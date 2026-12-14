@@ -74,8 +74,9 @@ jobs:
         run: |
           set -euo pipefail
           pyinstaller packaging/apprestore-cli.spec --noconfirm --clean --distpath dist-cli --workpath build-cli
+          version="$(python apprestore.py --version | tr -d '\r')"
           python packaging/package_cli.py --dist dist-cli --out cli-dist \
-            --expect-version "$(python -c 'import apprestore_core; print(apprestore_core.__version__)')" \
+            --expect-version "$version" \
             --ipatool-archive "dist/ipatool/ipatool-2.8.1-${{ matrix.ipatool_asset }}.tar.gz"
           test -f "cli-dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

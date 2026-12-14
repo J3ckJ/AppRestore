@@ -27,6 +27,9 @@ def _zip(extra=(), mac=False):
             archive.writestr(prefix + name + suffix, b"fixture")
         for path, kind, data in extra:
             info = zipfile.ZipInfo(path)
+            # ZipInfo normalizes backslashes to slashes on Windows at construction.
+            # Preserve the raw fixture name in the local and central headers.
+            info.filename = path
             info.external_attr = (kind | 0o755) << 16
             archive.writestr(info, data)
     return buffer.getvalue()
@@ -203,8 +206,11 @@ def test_cancellation_removes_partial_download(tmp_path):
                                   "AppRestore/CON", "AppRestore/space ", "AppRestore/a\\b",
                                   "AppRestore/APPRESTORE.EXE", "AppRestore/ipatool.exe/x", "wrong/file"])
 def test_archive_rejects_unsafe_names(tmp_path, name):
+    data = _zip([(name, stat.S_IFREG, b"x")])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert archive.infolist()[-1].orig_filename == name
     with pytest.raises(updater.UpdateError):
-        _download(tmp_path, _zip([(name, stat.S_IFREG, b"x")]))
+        _download(tmp_path, data)
     assert list(tmp_path.iterdir()) == []
 
 

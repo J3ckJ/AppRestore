@@ -27,6 +27,7 @@ jobs:
       - name: Install
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/build.lock
           python -m pip install --require-hashes --only-binary=:all: --no-deps --find-links requirements/wheels -r requirements/runtime.lock
           python -m pip install --no-deps --no-build-isolation .
@@ -46,12 +47,15 @@ jobs:
         run: |
           pyinstaller packaging/apprestore-gui.spec --noconfirm --clean
       - name: Package, self-test and verify the release zip
-        shell: pwsh
+        shell: bash
         run: |
+          set -euo pipefail
           bash packaging/build-ipatool.sh windows-amd64
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python packaging/package_gui.py --out gui-dist --ipatool-archive dist/ipatool/ipatool-2.8.1-windows-amd64.tar.gz
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          version="$(python apprestore.py --version | tr -d '\r')"
+          python packaging/package_gui.py --out gui-dist --expect-version "$version" \
+            --ipatool-archive dist/ipatool/ipatool-2.8.1-windows-amd64.tar.gz
+          test -s gui-dist/AppRestore-GUI-Windows-safe.zip
+          test -s gui-dist/AppRestore-GUI-Windows-safe.zip.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -67,11 +71,33 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS GUI artifact
-    runs-on: macos-latest
+    name: macOS GUI artifact / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+            ipatool_asset: macos-arm64
+            artifact: AppRestore-GUI-macOS
+          - runner: macos-15-intel
+            arch: x86_64
+            ipatool_asset: macos-amd64
+            artifact: AppRestore-GUI-macOS-Intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check runner architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Set up stable ABI wheel builder
+        if: matrix.arch == 'x86_64'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Build locked cryptography wheel on Intel
+        if: matrix.arch == 'x86_64'
+        run: python packaging/intel_crypto.py build
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
@@ -100,24 +126,22 @@ jobs:
       - name: Package, self-test and verify the release zip
         run: |
           set -euo pipefail
-          case "$(uname -m)" in
-            arm64) ipatool_asset="macos-arm64" ;;
-            x86_64) ipatool_asset="macos-amd64" ;;
-            *) echo "unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
-          esac
-          bash packaging/build-ipatool.sh "$ipatool_asset"
-          python packaging/package_gui.py --out gui-dist \
-            --ipatool-archive "dist/ipatool/ipatool-2.8.1-${ipatool_asset}.tar.gz"
+          bash packaging/build-ipatool.sh "${{ matrix.ipatool_asset }}"
+          version="$(python apprestore.py --version | tr -d '\r')"
+          python packaging/package_gui.py --out gui-dist --expect-version "$version" \
+            --ipatool-archive "dist/ipatool/ipatool-2.8.1-${{ matrix.ipatool_asset }}.tar.gz"
+          test -s "gui-dist/${{ matrix.artifact }}.zip"
+          test -s "gui-dist/${{ matrix.artifact }}.zip.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: selftest-macos
+          name: selftest-macos-${{ matrix.arch }}
           path: gui-dist/selftest-macos.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: AppRestore-GUI-macOS
+          name: ${{ matrix.artifact }}
           path: |
-            gui-dist/AppRestore-GUI-macOS.zip
-            gui-dist/AppRestore-GUI-macOS.zip.sha256
+            gui-dist/${{ matrix.artifact }}.zip
+            gui-dist/${{ matrix.artifact }}.zip.sha256
           if-no-files-found: error

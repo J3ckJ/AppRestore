@@ -6,6 +6,11 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      extended:
+        description: Test the full native matrix with Qt and installers
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -44,14 +49,31 @@ jobs:
             requirements/wheel-build.lock
 
       - name: Install project and test runner
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/build.lock
           python -m pip install --require-hashes --only-binary=:all: --no-deps --find-links requirements/wheels -r requirements/runtime.lock
           python -m pip install --no-deps --no-build-isolation --editable .
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/test.lock
 
+      - name: Check CLI dependencies
+        run: python -m pip check
+
+      - name: Install locked GUI test dependencies
+        if: inputs.extended
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/gui-build.txt
+          python -m pip check
+
       - name: Run tests
-        run: python -m pytest -q
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Fusion
+        run: python -m pytest -q -ra --tb=short
 
       - name: Validate relocatable module entrypoint
         shell: pwsh
@@ -63,7 +85,7 @@ jobs:
           }
 
       - name: Compile Python sources
-        run: python -m compileall -q apprestore.py apprestore_core scripts tests
+        run: python -m compileall -q apprestore.py apprestore_core apprestore_gui packaging scripts tests
 
       - name: Build and validate release assets
         if: matrix.python-version == '3.12'
@@ -74,6 +96,13 @@ jobs:
             throw "release build failed"
           }
 
+          foreach ($File in @("apprestore.ps1", "install-windows.ps1", "uninstall-windows.ps1", "dist/install.ps1")) {
+            $Errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $File).Path, [ref]$null, [ref]$Errors
+            )
+            if ($Errors.Count) { throw "PowerShell syntax error in $File - $Errors" }
+          }
           $Version = (& python apprestore.py --version).Trim()
           $ArchiveName = "AppRestore-$Version-source.zip"
           $ArchivePath = Join-Path "dist" $ArchiveName
@@ -126,9 +155,14 @@ jobs:
           }
 
   macos-tests:
-    name: macOS / install contract
-    runs-on: macos-latest
-    timeout-minutes: 20
+    name: ${{ matrix.runner }} / Python ${{ matrix.python-version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.extended && '["macos-latest","macos-15-intel"]' || '["macos-latest"]') }}
+        python-version: ${{ fromJSON(inputs.extended && '["3.11","3.12","3.13"]' || '["3.12"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
 
     env:
       PYTHONUTF8: "1"
@@ -140,10 +174,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Set up stable ABI wheel builder
+        if: matrix.runner == 'macos-15-intel'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+
+      - name: Build locked cryptography wheel on Intel
+        if: matrix.runner == 'macos-15-intel'
+        run: python packaging/intel_crypto.py build
+
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
             requirements/runtime.lock
@@ -151,7 +195,9 @@ jobs:
             requirements/wheel-build.lock
 
       - name: Install project and test runner
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/build.lock
           python -m pip install --require-hashes --only-binary=:all: --no-deps --find-links requirements/wheels -r requirements/runtime.lock
           python -m pip install --no-deps --no-build-isolation --editable .
@@ -163,10 +209,26 @@ jobs:
           /bin/bash -n install-macos.sh
           /bin/bash -n scripts/install.sh.in
 
+      - name: Check CLI dependencies
+        run: python -m pip check
+
+      - name: Install locked GUI test dependencies
+        if: inputs.extended
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/gui-build.txt
+          python -m pip check
+
       - name: Run tests
-        run: python -m pytest -q
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Fusion
+        run: python -m pytest -q -ra --tb=short
 
       - name: Rebuild vendored wheel byte-for-byte
+        if: matrix.python-version == '3.12'
         run: /bin/bash scripts/verify-vendored-wheel-macos.sh
 
       - name: Validate relocatable module entrypoint
@@ -176,7 +238,7 @@ jobs:
           test "$actual" = "$expected"
 
       - name: Compile Python sources
-        run: python -m compileall -q apprestore.py apprestore_core scripts tests
+        run: python -m compileall -q apprestore.py apprestore_core apprestore_gui packaging scripts tests
 
       - name: Build release assets
         run: python scripts/build-release.py
