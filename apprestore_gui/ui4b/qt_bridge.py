@@ -158,7 +158,7 @@ class PickerModel(QAbstractListModel):
             headers.append(header)
         self._headers = headers
         same = len(rows) == len(self._rows) and all(
-            a.get("key") == b.get("key") for a, b in zip(rows, self._rows)
+            a.get("key") == b.get("key") for a, b in zip(rows, self._rows, strict=True)
         )
         if not same:
             self.beginResetModel()
@@ -167,7 +167,7 @@ class PickerModel(QAbstractListModel):
             return
         old = self._rows
         self._rows = list(rows)
-        for i, (a, b) in enumerate(zip(old, rows)):
+        for i, (a, b) in enumerate(zip(old, rows, strict=True)):
             if a != b:
                 self.dataChanged.emit(self.index(i), self.index(i))
 
@@ -1576,7 +1576,7 @@ class Restore4b(QObject):
         if action == "stop":
             self.stop()
         elif action == "ipa":
-            self.pickIpaRequested.emit()  # QML FileDialog: only a file already on this computer
+            self.pickIpaRequested.emit()  # Local file picker: only a file already on this computer
         elif action == "files":
             self.openFiles()
         elif action == "signin":

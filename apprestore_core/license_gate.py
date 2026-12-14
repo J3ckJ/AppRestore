@@ -322,7 +322,9 @@ def run_with_free_license(
     except _AlreadyOwned:
         return attempt()
     except PurchaseRefused as refused:
-        raise refused.__cause__ or refused  # the original error, unjournaled
+        if refused.__cause__ is not None:
+            raise refused.__cause__ from None
+        raise
     except PreflightBlocked:
         raise LicenseDenied(NEEDS_PATCHED_IPATOOL_TEXT) from missing
     if entry is None:

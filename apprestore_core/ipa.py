@@ -193,7 +193,7 @@ def scan_ipas(
             continue
         walk_failed = False
 
-        def record_walk_error(error: OSError) -> None:
+        def record_walk_error(error: OSError, root: Path = root) -> None:
             nonlocal walk_failed
             walk_failed = True
             errors.append((Path(error.filename or root), str(error)))

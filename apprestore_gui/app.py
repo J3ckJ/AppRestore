@@ -180,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         window.reload_library()
         window.reload_doctor()
         app.processEvents()
-        for key, label in NAV:
+        for key, _label in NAV:
             window._show_page(key)
             app.processEvents()
             pix = window.grab()

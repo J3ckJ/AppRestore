@@ -121,7 +121,7 @@ patches=(
   "0006-ipatool-product-post-redirects.patch:1d9c10872990e9fff6802de101726ddbad13f26fedd2054ba202dae8f6691251"
   "0007-ipatool-purchase-evidence.patch:e4b25df28cc2e8c7e01aae855d556c8d49e8437ffb0590e56ed515d64088632e"
   "0008-ipatool-unavailable-redownload-update-probe.patch:fcfb39ecab336f7a865c0b7beea1b859ded469e333acba9a31c0f5a96684850d"
-  "0009-ipatool-session-and-store-safety.patch:a6bf15f34956731af8e70fd79bcde7ed0e2be2cdcdff7196ce1e15439b27f3c0"
+  "0009-ipatool-session-and-store-safety.patch:4941badce16c4debe4428c673ec1c518998deccfe4b6a921b4e3d6d4523cd487"
   "0015-ipatool-dependencies.patch:5b696d02a44f10f0f56c4e7379ec22e9f2e85398c3b93626d21ad8bd4746c123"
 )
 for entry in "${patches[@]}"; do

@@ -184,7 +184,7 @@ class CachedPurchase:
         else:
             text = str(date or "")
         return cls(
-            track_id=int(getattr(purchase, "track_id")),
+            track_id=int(purchase.track_id),
             bundle_id=str(getattr(purchase, "bundle_id", "") or ""),
             name=str(getattr(purchase, "name", "") or ""),
             purchase_date=text,

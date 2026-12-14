@@ -1,6 +1,5 @@
 import QtQuick
 import QtQml
-import QtQuick.Dialogs
 import QtQuick.Window
 import QtQuick.Controls as Controls
 import QtQuick.Controls.Basic as Basic
@@ -284,15 +283,4 @@ Window {
         sourceComponent: ConsentSheet {}
     }
 
-    // «Файлы IPA» / «Есть файл IPA для …»: only a file already on this computer
-    FileDialog {
-        id: ipaDialog
-        title: "Файл IPA на этом компьютере"
-        nameFilters: ["Файлы IPA (*.ipa)"]
-        onAccepted: ui.installIpaFile(selectedFile.toString())
-    }
-    Connections {
-        target: ui
-        function onPickIpaRequested() { ipaDialog.open() }
-    }
 }

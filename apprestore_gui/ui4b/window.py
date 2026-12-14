@@ -25,6 +25,34 @@ def load(engine: QQmlApplicationEngine, controller: QObject, icon_book: QObject)
     return bool(engine.rootObjects())
 
 
+def _open_ipa_picker(controller: Any, keep: list[Any]) -> None:
+    """Use a native asynchronous picker without the Qt Quick Fusion sizing loop."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QFileDialog
+
+    if any(isinstance(d, QFileDialog) and d.isVisible() for d in keep):
+        return
+    profile = controller._profile()
+    dialog = QFileDialog(None, "Файл IPA на этом компьютере")
+    dialog.setFileMode(QFileDialog.FileMode.ExistingFile)
+    dialog.setNameFilter("Файлы IPA (*.ipa)")
+    dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+
+    def selected(path: str) -> None:
+        if controller._profile() == profile:
+            controller.installIpaFile(path)
+
+    def finished(_result: int) -> None:
+        if dialog in keep:
+            keep.remove(dialog)
+        dialog.deleteLater()
+
+    dialog.fileSelected.connect(selected)
+    dialog.finished.connect(finished)
+    keep.append(dialog)
+    dialog.show()
+
+
 def build(settings: QSettings) -> tuple[QQmlApplicationEngine | None, list[Any]]:
     """The real window: QuickSession (pymobiledevice3, ipatool_api, purchases cache,
     license_gate/license_guard), IconBook (icons_cache), region_probe. No fakes here:
@@ -102,6 +130,7 @@ def build(settings: QSettings) -> tuple[QQmlApplicationEngine | None, list[Any]]
     controller.changed.connect(remember_onboarding)
     controller.archiveSearchChanged.connect(lambda on: settings.setValue(ARCHIVE_KEY, bool(on)))
     controller.updateAvailable.connect(show_update)
+    controller.pickIpaRequested.connect(lambda: _open_ipa_picker(controller, keep))
     controller.openDocRequested.connect(open_doc)
     source.changed.connect(queue_icons)
     controller.finder.changed.connect(queue_icons)

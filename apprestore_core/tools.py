@@ -1025,7 +1025,7 @@ class AppRestoreTools:
             free = int(str(info["FSFreeBytes"]))
         except (AttributeError, KeyError, TypeError, ValueError):
             return  # Some iOS versions do not report free bytes through AFC.
-        if 0 <= free < ipa.stat().st_size + 16 * 1024 * 1024:
+        if 0 <= free < (await asyncio.to_thread(ipa.stat)).st_size + 16 * 1024 * 1024:
             raise ToolUnavailable("Недостаточно места для временной копии IPA на устройстве.")
 
     def install_ipa(self, udid: str, ipa: Path) -> InstallRequestState:

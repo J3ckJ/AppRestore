@@ -327,10 +327,10 @@ def _exclusive_writer_lock(target: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            flock = getattr(fcntl, "flock")
-            lock_ex = int(getattr(fcntl, "LOCK_EX"))
-            lock_nb = int(getattr(fcntl, "LOCK_NB"))
-            lock_un = int(getattr(fcntl, "LOCK_UN"))
+            flock = fcntl.flock
+            lock_ex = int(fcntl.LOCK_EX)
+            lock_nb = int(fcntl.LOCK_NB)
+            lock_un = int(fcntl.LOCK_UN)
             while True:
                 try:
                     flock(handle.fileno(), lock_ex | lock_nb)

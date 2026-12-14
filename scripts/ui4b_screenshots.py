@@ -213,7 +213,7 @@ def main() -> int:
         prepare(controller, source, scenario, name)
         engine = QQmlApplicationEngine()
         warnings: list[str] = []
-        engine.warnings.connect(lambda ws: warnings.extend(w.toString() for w in ws))
+        engine.warnings.connect(lambda ws, warnings=warnings: warnings.extend(w.toString() for w in ws))
         if not load(engine, controller, icons):
             print(f"{name}: QML failed to load", file=sys.stderr)
             return 1

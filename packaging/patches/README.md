@@ -17,7 +17,7 @@ Go-тесты и маркеры бинарника проверяет `packaging
 | `0006-ipatool-product-post-redirects.patch` | POST продукта сохраняется при редиректах Apple (ограничены хост, путь, параметры, число переходов); Store AMD-подпись 2.8 пересчитывается для каждого адреса; `probe-download` идёт тем же подписанным путём | `1d9c10872990e9fff6802de101726ddbad13f26fedd2054ba202dae8f6691251` |
 | `0007-ipatool-purchase-evidence.patch` | HTTP 500 не считается лицензией; безопасные результаты каждого STDQ/GAME запроса (`purchaseAttempt`) | `e4b25df28cc2e8c7e01aae855d556c8d49e8437ffb0590e56ed515d64088632e` |
 | `0008-ipatool-unavailable-redownload-update-probe.patch` | пустой ответ volumeStore 2059 тоже ведёт в read-only канал redownload; `probe-download` смотрит канал `update_unpinned` (остаток бывших 0004/0008) | `fcfb39ecab336f7a865c0b7beea1b859ded469e333acba9a31c0f5a96684850d` |
-| `0009-ipatool-session-and-store-safety.patch` | Сессия без сохранённого пароля, ограниченные адреса, один явный вход, проверка лицензии, видимая история, привязка загрузки | `a6bf15f34956731af8e70fd79bcde7ed0e2be2cdcdff7196ce1e15439b27f3c0` |
+| `0009-ipatool-session-and-store-safety.patch` | Сессия без сохранённого пароля, ограниченные адреса, один явный вход, проверка лицензии, видимая история, привязка загрузки | `4941badce16c4debe4428c673ec1c518998deccfe4b6a921b4e3d6d4523cd487` |
 | `0015-ipatool-dependencies.patch` | Обновлённые версии модулей Go | `5b696d02a44f10f0f56c4e7379ec22e9f2e85398c3b93626d21ad8bd4746c123` |
 
 Итоговое поведение описано в [памятке по Store](../../docs/IPATOOL-AUDIT.md). Наличие `--all` проверяется через `list-purchases --help`. Не подавайте пароль связки через аргументы и переменные окружения.

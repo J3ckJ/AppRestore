@@ -106,7 +106,7 @@ def run_report(tools, targets: list[tuple[str, str]], output: Path, *,
         report["results"].append(row)
         tools.last_purchase_diagnostic = {"appId": sid, "attempts": []}
 
-        def check_session():
+        def check_session(row=row):
             try:
                 current = tools.ipatool_auth_info()
                 if str(current.get("email") or "").strip().casefold() != account or tools.account_country().upper() != country:
@@ -115,7 +115,7 @@ def run_report(tools, targets: list[tuple[str, str]], output: Path, *,
                 row["outcome"] = "account_unavailable"
                 raise
 
-        def attempt():
+        def attempt(sid=sid, version=version, row=row, check_session=check_session):
             # Check the local session before every operation, including the
             # download probe immediately after an optional license request.
             check_session()
@@ -131,7 +131,7 @@ def run_report(tools, targets: list[tuple[str, str]], output: Path, *,
                 raise ToolUnavailable("download channels did not offer a package and license")
             return probe
 
-        def before_purchase(_notice):
+        def before_purchase(_notice, sid=sid, check_session=check_session):
             try:
                 check_session()
             except Exception as exc:

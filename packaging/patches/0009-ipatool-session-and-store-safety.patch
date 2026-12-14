@@ -3711,7 +3711,7 @@ index 676b190..78c1541 100644
  
  	_, length, size, _, err := downloadResponseRange(response, start)
 diff --git a/pkg/appstore/appstore_download_parallel_test.go b/pkg/appstore/appstore_download_parallel_test.go
-index 9893bdf..0667006 100644
+index 9893bdf..f7cc651 100644
 --- a/pkg/appstore/appstore_download_parallel_test.go
 +++ b/pkg/appstore/appstore_download_parallel_test.go
 @@ -16,6 +16,7 @@ import (
@@ -3722,7 +3722,74 @@ index 9893bdf..0667006 100644
  	"github.com/majd/ipatool/v2/pkg/util/operatingsystem"
  	. "github.com/onsi/ginkgo/v2"
  	. "github.com/onsi/gomega"
-@@ -202,16 +203,49 @@ var _ = Describe("automatic parallel downloads", func() {
+@@ -49,6 +50,13 @@ type parallelDownloadFixture struct {
+ 	handler  http.HandlerFunc
+ }
+ 
++// A subprocess can reach the test server without synchronizing Go memory.
++func (fixture *parallelDownloadFixture) setHandler(handler http.HandlerFunc) {
++	fixture.mu.Lock()
++	defer fixture.mu.Unlock()
++	fixture.handler = handler
++}
++
+ func newParallelDownloadFixture(size int64) *parallelDownloadFixture {
+ 	fixture := &parallelDownloadFixture{
+ 		size:  size,
+@@ -56,9 +64,9 @@ func newParallelDownloadFixture(size int64) *parallelDownloadFixture {
+ 		store: &appstore{httpClient: newDownloadTestClient(), os: operatingsystem.New()},
+ 	}
+ 
+-	fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++	fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 		fixture.serve(writer, request, 1, `"fixture"`)
+-	}
++	})
+ 	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+ 		defer GinkgoRecover()
+ 
+@@ -76,9 +84,10 @@ func newParallelDownloadFixture(size int64) *parallelDownloadFixture {
+ 			rangeHeader: request.Header.Get("Range"),
+ 			validator:   request.Header.Get("If-Range"),
+ 		})
++		handler := fixture.handler
+ 		fixture.mu.Unlock()
+ 
+-		fixture.handler(writer, request)
++		handler(writer, request)
+ 	}))
+ 	DeferCleanup(fixture.server.Close)
+ 
+@@ -174,10 +183,10 @@ var _ = Describe("automatic parallel downloads", func() {
+ 	It("keeps one stream when the server ignores the initial range", func() {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+ 		fixture.writePrefix(4096)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			request.Header.Del("Range")
+ 			fixture.serve(writer, request, 1, `"fixture"`)
+-		}
++		})
+ 
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)).To(Succeed())
+ 		fixture.expectContents(1)
+@@ -186,7 +195,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 
+ 	DescribeTable("falls back to one stream without appending invalid staged bytes", func(status int, contentRange string, body string) {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			if strings.HasSuffix(request.Header.Get("Range"), "-") {
+ 				fixture.serve(writer, request, 1, `"fixture"`)
+ 
+@@ -196,26 +205,59 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			writer.Header().Set("Content-Range", contentRange)
+ 			writer.WriteHeader(status)
+ 			_, _ = io.WriteString(writer, body)
+-		}
++		})
+ 
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)).To(Succeed())
  		fixture.expectContents(1)
  
  		requests := fixture.recordedRequests()
@@ -3751,14 +3818,14 @@ index 9893bdf..0667006 100644
  
 +	DescribeTable("does not retry a throttled range as a new stream", func(status int) {
 +		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
-+		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
 +			if strings.HasSuffix(request.Header.Get("Range"), "-") {
 +				fixture.serve(writer, request, 1, `"fixture"`)
 +				return
 +			}
 +			writer.Header().Set("Retry-After", "17")
 +			writer.WriteHeader(status)
-+		}
++		})
 +		err := fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)
 +		Expect(errors.Is(err, errTransferRefused)).To(BeTrue())
 +		var limited *apphttp.RateLimitError
@@ -3776,6 +3843,104 @@ index 9893bdf..0667006 100644
  	It("restarts the fallback when If-Range detects a changed representation", func() {
  		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
  		var requests atomic.Int64
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			if requests.Add(1) == 1 {
+ 				fixture.serve(writer, request, 1, `"old"`)
+ 
+@@ -223,7 +265,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			}
+ 
+ 			fixture.serve(writer, request, 2, `"new"`)
+-		}
++		})
+ 
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)).To(Succeed())
+ 		fixture.expectContents(2)
+@@ -231,9 +273,9 @@ var _ = Describe("automatic parallel downloads", func() {
+ 
+ 	DescribeTable("keeps a single stream without a strong validator", func(validator string) {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			fixture.serve(writer, request, 1, validator)
+-		}
++		})
+ 
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)).To(Succeed())
+ 		fixture.expectContents(1)
+@@ -245,7 +287,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 
+ 	It("falls back when a valid range response is truncated mid-body", func() {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			value := request.Header.Get("Range")
+ 			if strings.HasSuffix(value, "-") {
+ 				fixture.serve(writer, request, 1, `"fixture"`)
+@@ -258,7 +300,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			writer.WriteHeader(http.StatusPartialContent)
+ 			writer.(http.Flusher).Flush()
+ 			_, _ = io.WriteString(writer, "truncated")
+-		}
++		})
+ 
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, nil)).To(Succeed())
+ 		fixture.expectContents(1)
+@@ -270,7 +312,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 	It("resumes the first stream after a disconnect and resets staged progress", func() {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+ 		var first atomic.Bool
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			if first.CompareAndSwap(false, true) {
+ 				writer.Header().Set("ETag", `"fixture"`)
+ 				writer.Header().Set("Content-Length", fmt.Sprint(fixture.size))
+@@ -282,7 +324,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			}
+ 
+ 			fixture.serve(writer, request, 1, `"fixture"`)
+-		}
++		})
+ 
+ 		progress := progressbar.NewOptions64(1, progressbar.OptionSetWriter(io.Discard))
+ 		Expect(fixture.store.downloadFile(context.Background(), fixture.server.URL, fixture.path, progress)).To(Succeed())
+@@ -297,7 +339,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+ 		var interrupted atomic.Bool
+ 		interrupted.Store(true)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			if interrupted.Load() && strings.HasSuffix(request.Header.Get("Range"), "-") {
+ 				writer.Header().Set("ETag", `"fixture"`)
+ 				writer.Header().Set("Content-Length", fmt.Sprint(fixture.size))
+@@ -311,7 +353,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			}
+ 
+ 			fixture.serve(writer, request, 1, `"fixture"`)
+-		}
++		})
+ 
+ 		ctx, cancel := context.WithCancel(context.Background())
+ 		DeferCleanup(cancel)
+@@ -376,7 +418,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 		fixture := newParallelDownloadFixture(parallelDownloadThreshold)
+ 		var interrupted atomic.Bool
+ 		interrupted.Store(true)
+-		fixture.handler = func(writer http.ResponseWriter, request *http.Request) {
++		fixture.setHandler(func(writer http.ResponseWriter, request *http.Request) {
+ 			if interrupted.Load() && strings.HasSuffix(request.Header.Get("Range"), "-") {
+ 				writer.Header().Set("ETag", `"fixture"`)
+ 				writer.Header().Set("Content-Length", fmt.Sprint(fixture.size))
+@@ -390,7 +432,7 @@ var _ = Describe("automatic parallel downloads", func() {
+ 			}
+ 
+ 			fixture.serve(writer, request, 1, `"fixture"`)
+-		}
++		})
+ 
+ 		executable, err := os.Executable()
+ 		Expect(err).NotTo(HaveOccurred())
 diff --git a/pkg/appstore/appstore_download_product.go b/pkg/appstore/appstore_download_product.go
 index a2277a6..830393d 100644
 --- a/pkg/appstore/appstore_download_product.go

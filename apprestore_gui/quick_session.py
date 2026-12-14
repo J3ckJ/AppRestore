@@ -1699,12 +1699,10 @@ class QuickSession(QObject):
         self._output_tail = (self._output_tail + text.casefold())[-180:]
         if "err error" in self._output_tail or "success=false" in self._output_tail:
             return
-        match = None
-        for match in _PROGRESS.finditer(self._output_tail):
-            pass
-        if match is None:
+        matches = list(_PROGRESS.finditer(self._output_tail))
+        if not matches:
             return
-        percent = int(match.group(1))
+        percent = int(matches[-1].group(1))
         if percent <= 0:
             return
         if self._files_mode:

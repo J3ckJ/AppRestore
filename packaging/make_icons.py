@@ -60,7 +60,7 @@ def _gradient(size: int) -> Image.Image:
     grad = Image.new("RGBA", (1, 256))
     for y in range(256):
         k = y / 255
-        grad.putpixel((0, y), tuple(round(a + (b - a) * k) for a, b in zip(TOP, BOTTOM)) + (255,))
+        grad.putpixel((0, y), tuple(round(a + (b - a) * k) for a, b in zip(TOP, BOTTOM, strict=True)) + (255,))
     return grad.resize((size, size), Image.BICUBIC)
 
 
@@ -175,7 +175,7 @@ def write_ico(path: Path) -> None:
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     entries = b""
-    for px, data in zip(sizes, images):
+    for px, data in zip(sizes, images, strict=True):
         dim = 0 if px >= 256 else px
         entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
         offset += len(data)

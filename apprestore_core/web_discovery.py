@@ -329,7 +329,7 @@ def search_web_app_store_ids(term: str, *, limit: int = 5) -> list[dict[str, str
             )
         else:
             looked_up = [None] * len(wave)
-        for (store_id, _score), looked in zip(wave, looked_up):
+        for (store_id, _score), looked in zip(wave, looked_up, strict=False):
             if looked:
                 # Live listings must still look like the queried app.
                 if not _names_related(query, looked.get("name") or ""):

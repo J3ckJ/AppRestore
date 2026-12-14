@@ -233,3 +233,24 @@ def test_ipa_sheet_one_filled_button_only() -> None:
     qml = (QML / "components" / "FilesSheet.qml").read_text(encoding="utf-8")
     row = qml[qml.index('objectName: "filesInstall"'):qml.index("onClicked: ui.filesInstall")]
     assert "Theme.surfaceSoft" in row and "color: Theme.accent;" in row and "Theme.accentHover" not in row
+
+
+def test_native_picker_binds_device_and_closes(qapp, tmp_path):
+    from types import SimpleNamespace
+    from apprestore_gui.ui4b.window import _open_ipa_picker
+
+    installed, keep = [], []
+    current = ["phone A", "account"]
+    controller = SimpleNamespace(_profile=lambda: tuple(current), installIpaFile=installed.append)
+    path = str(tmp_path / "file.ipa")
+    _open_ipa_picker(controller, keep)
+    assert len(keep) == 1
+    dialog = keep[0]
+    current[0] = "phone B"
+    dialog.fileSelected.emit(path)
+    dialog.reject()
+    assert installed == [] and keep == []
+    _open_ipa_picker(controller, keep)
+    keep[0].fileSelected.emit(path)
+    keep[0].reject()
+    assert installed == [path] and keep == []

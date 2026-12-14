@@ -1427,7 +1427,7 @@ class MainWindow(QMainWindow):
 
         def done(rows: list[dict[str, str]]) -> None:
             built = []
-            for r, row in enumerate(rows):
+            for row in rows:
                 bundle_id = (row.get("bundleId") or "").strip()
                 store_id = (row.get("storeId") or "").strip() or None
                 app = MissingApp(

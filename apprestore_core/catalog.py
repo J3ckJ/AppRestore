@@ -1256,7 +1256,7 @@ def search_app_catalogs(term: str, *, limit: int = 10) -> list[dict[str, str]]:
         timeout=_remaining(deadline),
         executor=_ORCHESTRATION_EXECUTOR,
     )
-    for target, looked in zip(lookup_targets, lookup_results):
+    for target, looked in zip(lookup_targets, lookup_results, strict=False):
         if not looked:
             continue
         app = apps[target[0]]
