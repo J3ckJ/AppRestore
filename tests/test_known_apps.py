@@ -131,7 +131,8 @@ class ItunesSearchTests(unittest.TestCase):
             "apprestore_core.catalog._http_json",
             side_effect=fake_http,
         ):
-            apps = search_app_catalogs("GoneApp", limit=5)
+            with mock.patch.dict("os.environ", APPRESTORE_EXTERNAL_SEARCH="1"):
+                apps = search_app_catalogs("GoneApp", limit=5)
         self.assertEqual(len(apps), 1)
         self.assertEqual(apps[0]["storeId"], "111222333")
         self.assertIn("ipafilezone", apps[0]["source"])

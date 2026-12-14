@@ -1,70 +1,21 @@
-# Поставка патченого ipatool
+# Сборка комплектного ipatool
 
-GUI-релиз AppRestore собирает ipatool автоматически в CI. В ZIP/.app уже входит
-готовый бинарник: пользователю не нужно устанавливать Go, выполнять команды
-или собирать дополнительный компонент. Упаковщик принимает только архив,
-собранный текущим workflow; self-test проверяет обязательные расширения.
+Коммит `3e84853e2e5d60540a5022b64895d496910144eb` проекта majd/ipatool, патчи 0001–0009 и 0015 из [манифеста сборки](build-ipatool.sh), Go 1.26.12. Маркер исполнения `ipatool version 2.8.1-apprestore.2`. Имя архива сохраняет базовую версию 2.8.1. Старые архивы этой версии не подходят.
 
-## Закреплённые входные данные
+На macOS и Linux из корня проекта запустите `bash packaging/bootstrap-ipatool.sh` для установки в `bin`. Для выпуска на Windows используется `bash packaging/build-ipatool.sh windows-amd64`, для macOS — аргумент `macos-arm64` или `macos-amd64` на соответствующем хосте. Для проверки Go на Linux есть `linux-amd64`. Linux не является поддерживаемой сборкой приложения.
 
-- Исходники: `majd/ipatool` v2.8.1, коммит `3e84853e2e5d60540a5022b64895d496910144eb`
-  (новый вход Apple: локальная Anisette, provisioning, Store AMD-подписи).
-- Go: `go1.26.5` (как в upstream v2.8.1).
-- Патчи: `packaging/patches/0001–0008`, каждый проверяется по SHA-256 в
-  `packaging/build-ipatool.sh`, порядок применения фиксирован.
-- Архив: воспроизводимый tar.gz, фиксированные mtime/uid/gid/gzip headers.
+Сценарий проверяет коммит, SHA‑256 каждого патча и целостность модулей. После генерации тестовых объектов выполняются тесты. В `dist/ipatool` ожидается архив с одним исполняемым файлом в `bin`. Используйте его при упаковке GUI и CLI. Установщики получают хеш именно этого архива через `packaging/pin_helpers.py` в сборочном процессе. Не заменяйте его бинарником из PATH. Локальная версия подтверждает совместимость, происхождение проверяется отдельно.
 
-Что делает каждый патч и что убрано при переходе на 2.8.1 — в
-[patches/README.md](patches/README.md). Повторную загрузку снятых с App Store
-приложений upstream 2.8.1 делает сам.
+Перед сменой версии синхронизируйте `paths.IPATOOL_BUILD`, `packaging/fetch_ipatool.py`, сценарии сборки, установщики и workflow. Обновите тесты совместимости. [Описание изменений и проверок](../docs/IPATOOL-AUDIT.md).
 
-Первый вход в Apple ID у ipatool 2.8 скачивает компоненты: библиотеку Unicorn
-(`~/Library/Caches/ipatool/unicorn/2.1.4`, с files.pythonhosted.org) и
-фреймворки Apple для подписей (`~/Library/Caches/ipatool/sap/…`, с серверов
-Apple). Это несколько минут и около 80 МБ; дальше всё берётся из кэша.
+### Windows x64 из исходников
 
-Подробный аудит возможностей и ограничения: [IPATOOL-AUDIT.md](../docs/IPATOOL-AUDIT.md).
-
-## Сборка для разработчика
-
-На macOS: `bash packaging/bootstrap-ipatool.sh` (потребуются Command Line Tools
-для Git и C-компилятора). Скрипт скачивает закреплённый Go при необходимости,
-проверяет хэш, собирает архив и устанавливает `bin/ipatool`.
-
-На Windows с Git Bash и Go 1.26.5:
+Установите Git for Windows, Python и Go 1.26.12. В Git Bash из корня проекта соберите helper, затем извлеките ровно тот файл, который прошёл проверки.
 
 ```bash
 bash packaging/build-ipatool.sh windows-amd64
+mkdir -p bin
+tar -xOzf dist/ipatool/ipatool-2.8.1-windows-amd64.tar.gz bin/ipatool-2.8.1-windows-amd64.exe > bin/ipatool.exe
+cp packaging/ipatool-LICENSE.txt bin/
+python -I packaging/check_helper.py bin/ipatool.exe
 ```
-
-Результат: `dist/ipatool/ipatool-2.8.1-windows-amd64.tar.gz`. Этот архив передаётся
-`packaging/package_gui.py --ipatool-archive <путь>` после PyInstaller.
-Прежний `bootstrap-ipatool.ps1` удалён в текущем рабочем дереве и здесь не используется.
-
-Программа из исходников сначала ищет `bin/ipatool(.exe)` в корне репозитория,
-затем рядом с Python и в PATH. Локальный `bin/` и кэши `build/` игнорируются Git.
-
-## Проверки до упаковки
-
-1. Проверяются закреплённый коммит, SHA-256 каждого патча и точная версия Go.
-2. Генерируются моки и выполняются Go-тесты `pkg/appstore` и `cmd` без Apple ID.
-3. Проверяются бинарные маркеры входа 2.8 и патчей 0001–0008, версия 2.8.1.
-4. Упаковщик запускает self-test готового GUI и health-check распакованного архива.
-
-Локальная Windows-сборка и тесты проверены 12.10.2026. macOS на этой машине
-не проверялся. Эти проверки не подтверждают выдачу конкретного приложения Apple:
-для этого нужна отдельная попытка на Apple ID владельца.
-
-## Совместимость старых установщиков
-
-Установщики 0.4.1 скачивают архивы из релиза
-[`ipatool-2.8.1-apprestore`](https://github.com/J3ckJ/AppRestore/releases/tag/ipatool-2.8.1-apprestore).
-Они собраны `build-ipatool.yml` (запуск 43527795493, коммит b2e9537); их SHA-256
-закреплены в `fetch_ipatool.py`, `install-macos.sh`, `install-windows.ps1`,
-`apprestore_core/tools.py` и `THIRD_PARTY_NOTICES.md`. Сборка Go не побайтово
-воспроизводима между машинами, поэтому при пересборке архивов нужно заново
-опубликовать их и обновить все закреплённые хэши. Старый `ipatool-2.6.0-redirect`
-больше не годится для входа: Apple отвечает ему пустым HTTP 204.
-
-Сборка не читает пароль Apple ID, пароль связки или аккаунт; сетевые обращения
-нужны только для исходников, Go и зависимостей. Секреты не попадают в бинарник.

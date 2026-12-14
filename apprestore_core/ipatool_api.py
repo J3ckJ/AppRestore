@@ -17,7 +17,7 @@ GUI asks for the passphrase in its hidden terminal.
 
 Public API (for Dima):
 
-    client = IpatoolClient("/path/to/ipatool")         # passphrase from env; handed to ipatool via env (patch 0003) or flag (old)
+    client = IpatoolClient("/path/to/ipatool", keychain_passphrase=passphrase)
     check = client.session_alive(timeout=8.0)          # -> SessionCheck
     check.state                                        # SessionState.ALIVE / EXPIRED / NO_NETWORK
     for page in client.iter_purchases(cancel_event):   # -> Iterator[PurchasesPage]
@@ -118,7 +118,7 @@ class ErrorCode(str, enum.Enum):
     RATE_LIMITED = "rate_limited"
     AUTH_SERVER_UNUSABLE = "auth_server_unusable"
     #: ipatool >= 2.8 could not prepare Apple's sign-in components (Unicorn
-    #: runtime, Store frameworks from swcdn.apple.com, provisioning emulator).
+    #: runtime, Store frameworks from updates.cdn-apple.com, provisioning emulator).
     SIGNIN_COMPONENTS = "signin_components"
     # Transport
     NETWORK = "network"
@@ -241,13 +241,18 @@ _RULES: Sequence[tuple[ErrorCode, "re.Pattern[str]"]] = tuple(
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_GUID_RE = re.compile(r"(guid=)[0-9A-Fa-f]+")
+_GUID_RE = re.compile(r"(guid=)[0-9A-Fa-f-]+", re.IGNORECASE)
+_URL_RE = re.compile(r"""\b(?:https?|socks[45]h?)://[^\s"']+""", re.IGNORECASE)
+_HEADER_RE = re.compile(
+    r'((?:proxy-authorization|authorization|set-cookie|cookie)\s*[:=]\s*)[^\r\n]*',
+    re.IGNORECASE,
+)
 # key:value / key=value, где ключ — чувствительное имя (cookie, токен, dsid,
 # wosid-lite и т.п.). Значение (в кавычках или до разделителя ; , } пробел)
 # заменяется на <redacted>. Регистр ключа игнорируется.
 _SENSITIVE_KV_RE = re.compile(
     r'("?(?:set-cookie|cookie|wosid[\w-]*|mz_at[\w-]*|dsid|x-dsid|'
-    r'x-apple-[\w-]*|passwordtoken|password|token|x-token|authorization|'
+    r'directoryservicesidentifier|x-apple-[\w-]*|passwordtoken|passphrase|password|token|x-token|authorization|'
     r'x-apple-session-token|x-apple-jingle-correlation-key)"?\s*[:=]\s*)'
     r'("[^"]*"|[^\s,;}]+)',
     re.IGNORECASE,
@@ -266,6 +271,8 @@ def _redact(text: str, secrets: Sequence[str] = ()) -> str:
     for secret in secrets:
         if secret:
             text = text.replace(secret, "<redacted>")
+    text = _URL_RE.sub("<url>", text)
+    text = _HEADER_RE.sub(r"\1<redacted>", text)
     text = _EMAIL_RE.sub("<email>", text)
     text = _SENSITIVE_KV_RE.sub(r"\1<redacted>", text)
     text = _COOKIE_PAIR_RE.sub(r"\1=<redacted>", text)
@@ -402,9 +409,12 @@ def run_verbose_scrubbed(
 
     import threading
 
+    from .command import child_env
+
     spawn = popen or subprocess.Popen
     proc = spawn(  # noqa: S603 - fixed argv, no shell
         list(argv),
+        env=child_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -531,6 +541,7 @@ class PurchasesPage:
     pages: Optional[int]
     is_last: bool
     elapsed_s: float = 0.0
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -567,11 +578,9 @@ class Capabilities:
         return self.list_purchases_all and self.passphrase_stdin and self.auth_info_country is not False
 
 
-#: The patched ``list-purchases`` rejects ``--all`` together with ``--page``
-#: before it opens the keychain or the network (patch 0002); an old binary
-#: answers "unknown flag: --all".  Used as the offline capability probe.
-ALL_FLAG_PROBE_ARGS = ("list-purchases", "--all", "--page", "2", "--format", "json", "--non-interactive")
-ALL_FLAG_PROBE_MARKER = "--all cannot be combined with --page or --max-results"
+# Help is offline. Error text for deliberately invalid commands is redacted.
+ALL_FLAG_PROBE_ARGS = ("list-purchases", "--help")
+ALL_FLAG_PROBE_MARKER = re.compile(r"(?m)^[ \t]+--all[ \t]+")
 
 
 def _parse_time(value: object) -> Optional[datetime]:
@@ -616,10 +625,8 @@ Runner = Callable[..., RunResult]
 #:            (never the ``--keychain-passphrase`` flag, never env, both leak:
 #:            flag shows in ``ps``, env in ``/proc/<pid>/environ``). The caller
 #:            (GUI) then collects the passphrase interactively.
-#:   "flag" — ``--keychain-passphrase <pass>`` (bench only; visible in ps).
-#:   "env"  — IPATOOL_KEYCHAIN_PASSPHRASE env var (bench only; visible in
-#:            /proc/<pid>/environ). Only ever chosen when asked explicitly.
-PassphraseVia = str  # "auto" | "env" | "flag"
+#:   "stdin" — require ``--keychain-passphrase-stdin`` without probing.
+PassphraseVia = str  # "auto" | "stdin"
 
 #: The stdin passphrase flag; present in ``ipatool --help`` only with AppRestore's
 #: patch 0003.  Its presence is how "auto" detects a patched binary.
@@ -680,12 +687,10 @@ class IpatoolClient:
         passphrase_via: PassphraseVia = "auto",
         base_env: Optional[Mapping[str, str]] = None,
     ) -> None:
-        if passphrase_via not in ("auto", "env", "flag"):
-            raise ValueError("passphrase_via must be 'auto', 'env' or 'flag'")
+        if passphrase_via not in ("auto", "stdin"):
+            raise ValueError("passphrase_via must be 'auto' or 'stdin'")
         self.binary = binary
-        self._passphrase = (
-            keychain_passphrase if keychain_passphrase is not None else os.environ.get(PASSPHRASE_ENV, "")
-        )
+        self._passphrase = keychain_passphrase or ""
         self._run = runner or _subprocess_runner
         self.probe_app_id = probe_app_id
         self._clock = clock
@@ -716,16 +721,14 @@ class IpatoolClient:
     def _all_flag_supported(self) -> bool:
         """True when ``list-purchases --all`` exists (patch 0002).  Offline, cached.
 
-        ``--all --page 2`` is an invalid combination: the patched binary
-        refuses it before reading the keychain; the old one does not know
-        ``--all``.  No passphrase, no stdin, no account access.
+        Inspect the flag list without invoking a history operation.
         """
 
         if self._all_supported is None:
             try:
                 result = self._run([self.binary, *ALL_FLAG_PROBE_ARGS], 20.0,
                                    self._env_without_passphrase(), None)
-                self._all_supported = ALL_FLAG_PROBE_MARKER in (result.stdout + result.stderr)
+                self._all_supported = result.returncode == 0 and bool(ALL_FLAG_PROBE_MARKER.search(result.stdout))
             except (OSError, subprocess.SubprocessError):
                 self._all_supported = False
         return self._all_supported
@@ -741,6 +744,25 @@ class IpatoolClient:
             passphrase_stdin=self._stdin_flag_supported(),
             auth_info_country=self._auth_info_country,
         )
+
+    def supports_purchase_binding(self) -> bool:
+        """The command must support all constraints on a purchase, even after an upgrade."""
+        try:
+            stat = os.stat(self.binary)
+            identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            if getattr(self, "_purchase_identity", None) == identity:
+                return True
+            result = self._run([self.binary, "purchase", "--help"], 20.0,
+                               self._env_without_passphrase(), None)
+            help_text = result.stdout + result.stderr
+            if result.returncode == 0 and all(flag in help_text for flag in (
+                "--expected-account-sha256", "--expected-country", "--expected-bundle-id",
+            )):
+                self._purchase_identity = identity
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return False
 
     def can_acquire_license(self) -> bool:
         """True only for AppRestore's patched build (see :class:`Capabilities`)."""
@@ -770,39 +792,24 @@ class IpatoolClient:
                                "ipatool без патчей AppRestore: " + ", ".join(missing))
 
     def passphrase_method(self) -> str:
-        """How the passphrase will be delivered: 'stdin' | 'flag' | 'env' | 'none'.
-
-        'none' means "auto" found no secure channel (old binary): the caller must
-        collect the passphrase interactively (GUI hidden terminal) instead. The
-        flag and env channels are chosen ONLY when asked for explicitly, because
-        both leak the secret (flag -> ps, env -> /proc/<pid>/environ).
-        """
-
-        if self._passphrase_via == "flag":
-            return "flag"
-        if self._passphrase_via == "env":
-            return "env"
-        # auto: stdin on a patched binary, otherwise no secure method at all.
-        return "stdin" if self._stdin_flag_supported() else "none"
+        """Use stdin exclusively, or signal that interactive input is needed."""
+        if self._passphrase_via == "stdin" or self._stdin_flag_supported():
+            return "stdin"
+        return "none"
 
     def passphrase_uses_env(self) -> bool:
-        """Back-compat: True only when the passphrase is delivered via env."""
-
-        return self.passphrase_method() == "env"
+        """Retained for callers that check the security of the channel."""
+        return False
 
     def _env_without_passphrase(self) -> dict[str, str]:
         # Never inherit a stray IPATOOL_KEYCHAIN_PASSPHRASE from the parent: a
         # patched ipatool ignores env when fed via stdin, but we also refuse to
         # pass it along so it can never leak via the child's /proc environ.
-        env = dict(self._base_env)
-        env.pop(PASSPHRASE_ENV, None)
-        return env
+        protected = {PASSPHRASE_ENV, "APPRESTORE_BENCH_KEYCHAIN_PASSPHRASE"}
+        return {key: value for key, value in self._base_env.items() if key.upper() not in protected}
 
     def _child_env(self) -> dict[str, str]:
-        env = self._env_without_passphrase()
-        if self._passphrase and self.passphrase_method() == "env":
-            env[PASSPHRASE_ENV] = self._passphrase
-        return env
+        return self._env_without_passphrase()
 
     def _passphrase_stdin(self) -> Optional[str]:
         """Text to feed on stdin, or None when the passphrase goes another way."""
@@ -816,10 +823,6 @@ class IpatoolClient:
         method = self.passphrase_method()
         if self._passphrase and method == "stdin":
             argv.append(PASSPHRASE_STDIN_FLAG)  # secret goes on stdin, not here
-        elif self._passphrase and method == "flag":
-            # Explicit opt-in only (bench). Visible in ps; argv is never logged
-            # or put into errors by this module.
-            argv += ["--keychain-passphrase", self._passphrase]
         return argv
 
     def _call(self, args: Sequence[str], timeout: float) -> dict:
@@ -833,8 +836,11 @@ class IpatoolClient:
                 "(скрытый терминал), флаг и env не используем — они светят пароль",
             )
         try:
-            result = self._run(self._argv(*args), timeout, self._child_env(),
-                               self._passphrase_stdin())
+            from .account_state import session_lock
+
+            with session_lock():
+                result = self._run(self._argv(*args), timeout, self._child_env(),
+                                   self._passphrase_stdin())
         except subprocess.TimeoutExpired:
             raise IpatoolError(ErrorCode.TIMEOUT, f"ipatool {args[0]} timed out after {timeout:g}s") from None
         except FileNotFoundError:
@@ -848,8 +854,8 @@ class IpatoolClient:
             raw = str((failure or {}).get("error") or "")
             if not raw:
                 tail = (result.stderr or result.stdout).strip().splitlines()[-1:] or [""]
-                raw = tail[0][:500]
-            detail = _redact(raw, (self._passphrase,))
+                raw = tail[0]
+            detail = _redact(raw, (self._passphrase,))[:500]
             code = classify_error(raw)
             if classify_failure(result.stdout, result.stderr) is ErrorCode.STORE_MISMATCH:
                 code = ErrorCode.STORE_MISMATCH  # -128 in metadata, even if "error" is vague
@@ -887,11 +893,8 @@ class IpatoolClient:
 
         * ALIVE      — Apple answered with versions, or with "license is
                        required" (9610), which also needs a valid token.
-        * EXPIRED    — a session/keychain code (see SESSION_CODES).  Note that
-                       ipatool itself retries once with a silent re-login using
-                       the saved password when Apple says 2034/2042; EXPIRED
-                       therefore means "even the re-login failed" (2FA needed,
-                       password changed, …) or there is no saved account.
+        * EXPIRED    — a session/keychain code (see SESSION_CODES).
+                       A fresh login always requires explicit user input.
         * NO_NETWORK — timeout, DNS, refused/reset connection, or an unknown
                        failure (we only declare EXPIRED on a definite signal,
                        so the GUI never forces a re-login on a flaky line).
@@ -937,6 +940,7 @@ class IpatoolClient:
             pages=1,
             is_last=True,
             elapsed_s=page.elapsed_s,
+            complete=page.complete,
         )
 
     @staticmethod
@@ -952,7 +956,8 @@ class IpatoolClient:
             is_last = page * page_size >= total if total is not None else len(items) < page_size
         else:
             pages, is_last = 1, True
-        return PurchasesPage(page, page_size, items, total, pages, is_last, elapsed)
+        complete = data.get("complete", True) is True and len(items) == len(raw_apps)
+        return PurchasesPage(page, page_size, items, total, pages, is_last, elapsed, complete)
 
     def iter_purchases(
         self,

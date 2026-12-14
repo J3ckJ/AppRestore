@@ -20,21 +20,27 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32 # v5.0.2
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: "1.26.5"
+          go-version: "1.26.12"
           cache: false
       - name: Install
         shell: pwsh
         run: |
-          python -m pip install -U pip
-          python -m pip install . -r requirements/gui-build.txt pytest
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/build.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps --find-links requirements/wheels -r requirements/runtime.lock
+          python -m pip install --no-deps --no-build-isolation .
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/test.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/gui-build.txt
+          python -m pip check
       - name: Test
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Basic
         run: |
-          python -m pytest -q tests/test_gui_icons.py tests/test_gui_adapter.py tests/test_gui_smoke.py tests/test_gui_errors.py tests/test_frozen_runtime.py tests/test_gui_updater.py tests/test_gui_update_ui.py tests/test_gui_packaging.py tests/test_auth_pty_posix.py tests/test_quick_session.py tests/test_ui4b_names_icons.py tests/test_ui4b_logic.py tests/test_ui4b_passphrase.py tests/test_account_vault.py tests/test_session_storage_errors.py tests/test_ui4b_eugene_bugs.py
+          python -m pytest -q
       - name: Build
         shell: pwsh
         run: |
@@ -56,8 +62,8 @@ jobs:
         with:
           name: AppRestore-GUI-Windows
           path: |
-            gui-dist/AppRestore-GUI-Windows.zip
-            gui-dist/AppRestore-GUI-Windows.zip.sha256
+            gui-dist/AppRestore-GUI-Windows-safe.zip
+            gui-dist/AppRestore-GUI-Windows-safe.zip.sha256
           if-no-files-found: error
 
   macos:
@@ -69,19 +75,25 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32 # v5.0.2
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version: "1.26.5"
+          go-version: "1.26.12"
           cache: false
       - name: Install
         run: |
-          python -m pip install -U pip
-          python -m pip install . -r requirements/gui-build.txt pytest
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/build.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps --find-links requirements/wheels -r requirements/runtime.lock
+          python -m pip install --no-deps --no-build-isolation .
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/test.lock
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r requirements/gui-build.txt
+          python -m pip check
       - name: Test
         env:
           QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          QT_QUICK_CONTROLS_STYLE: Basic
         run: |
-          python -m pytest -q tests/test_gui_icons.py tests/test_gui_adapter.py tests/test_gui_smoke.py tests/test_gui_errors.py tests/test_frozen_runtime.py tests/test_gui_updater.py tests/test_gui_update_ui.py tests/test_gui_packaging.py tests/test_auth_pty_posix.py tests/test_quick_session.py tests/test_ui4b_names_icons.py tests/test_ui4b_logic.py tests/test_ui4b_passphrase.py tests/test_account_vault.py tests/test_session_storage_errors.py tests/test_ui4b_eugene_bugs.py
+          python -m pytest -q
       - name: Build
         run: |
           pyinstaller packaging/apprestore-gui.spec --noconfirm --clean

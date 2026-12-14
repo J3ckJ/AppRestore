@@ -30,9 +30,9 @@ _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_POLL_SECONDS = 0.025
 _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _WINDOWS_REPARSE_POINT = 0x400
-_STORE_ID_RE = re.compile(r"(?:id)?(\d{8,12})\b", re.IGNORECASE)
+_STORE_ID_RE = re.compile(r"(?:id)?([1-9][0-9]{7,11})\b", re.IGNORECASE)
 _URL_ID_RE = re.compile(
-    r"/id(\d{8,12})(?:/|$)",
+    r"/id([1-9][0-9]{7,11})(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -67,8 +67,6 @@ def parse_app_store_id(value: str) -> str | None:
             candidate = url_match.group(1)
             return candidate if candidate.strip("0") else None
         return None
-    if text.isdigit() and 8 <= len(text) <= 12:
-        return text if text.strip("0") else None
     bare = _STORE_ID_RE.fullmatch(text)
     if bare:
         candidate = bare.group(1)
@@ -97,11 +95,7 @@ def _normalise_provenance(value: object, *, fallback: str) -> list[str]:
 
 def _normalise_store_id(value: object) -> str | None:
     store_id = str(value or "").strip()
-    if (
-        not store_id.isdigit()
-        or not 8 <= len(store_id) <= 12
-        or not store_id.strip("0")
-    ):
+    if not re.fullmatch("[1-9][0-9]{7,11}", store_id):
         return None
     return store_id
 
@@ -184,7 +178,7 @@ def _load_known_apps_unlocked(
         if len(raw) > _MAX_DOCUMENT_BYTES:
             raise ValueError("known-apps document exceeds the size limit")
         payload = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         if strict:
             raise KnownAppsDataError(
                 f"refusing to replace an unreadable known-apps document: {target}"
@@ -283,13 +277,26 @@ def _exclusive_writer_lock(target: Path) -> Iterator[None]:
     """Hold a sibling advisory lock on Windows and POSIX platforms."""
 
     lock_path = _lock_path(target)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+b")
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = lock_path.parent.lstat()
+    if (not stat.S_ISDIR(parent.st_mode)
+            or getattr(parent, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT
+            or os.name == "posix" and (parent.st_uid != os.getuid() or parent.st_mode & 0o022)):
+        raise KnownAppsLockError("unsafe known-apps directory")
     try:
-        try:
-            lock_path.chmod(0o600)
-        except OSError:
-            pass
+        observed = lock_path.lstat()
+    except FileNotFoundError:
+        observed = None
+    if observed is not None and (not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1
+                                or getattr(observed, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT):
+        raise KnownAppsLockError("invalid known-apps lock file")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    handle = os.fdopen(os.open(lock_path, flags, 0o600), "a+b")
+    try:
+        actual = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
+                or not os.path.samestat(actual, lock_path.lstat())):
+            raise KnownAppsLockError("known-apps lock file changed")
 
         deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
         if os.name == "nt":
@@ -376,6 +383,14 @@ def _merge_app(
     non_stronger_identity_conflict = (
         incoming_rank <= current_rank and (store_conflict or bundle_conflict)
     )
+
+    # An unverified catalogue pair must not become a confirmed association
+    # when the install establishes only one half of its identity.
+    if current_status == "candidate" and incoming_rank >= _STATUS_RANK["confirmed"]:
+        if incoming_bundle_id and not incoming_store_id:
+            current["storeId"] = None
+        elif incoming_store_id and not incoming_bundle_id:
+            current["bundleId"] = None
 
     for key, current_identity, incoming_identity in (
         ("storeId", current_store_id, incoming_store_id),
@@ -606,7 +621,6 @@ def remember_known_apps(
         return
 
     target = path or known_apps_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
     with _exclusive_writer_lock(target):
         current = _load_known_apps_unlocked(target, strict=True)
         for update in updates:

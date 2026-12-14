@@ -546,7 +546,7 @@ def test_release_build_is_deterministic_and_generates_bootstrap(
         unpacked_root / "dist" / "AppRestore-0.4.1-source.zip"
     ) == first_hashes[0]
 
-    if (3, 10) <= sys.version_info[:2] < (3, 14):
+    if (3, 11) <= sys.version_info[:2] < (3, 14):
         install_target = tmp_path / "source-zip-install-smoke"
         installed = subprocess.run(
             [

@@ -6,9 +6,8 @@ lookup in 1–2 fixed reference storefronts, cached — LEGAL §1.10). Here we o
 take the result: no lookups, no guessing.
 
 * ``NOT_IN_REGION`` → group «Нет в App Store вашей страны», caption only;
-* ``DELISTED`` → stays in «Удалённые», caption «удалено из App Store»;
-* ``UNKNOWN`` / ``AVAILABLE`` / no classifier → nothing changes. With no
-  classification that group stays empty and is not shown at all.
+* ``DELISTED`` → marked within «Нет на устройстве»;
+* ``UNKNOWN`` / ``AVAILABLE`` → separate labels in the neutral group.
 
 The captions live here and nowhere else (Макс sends his, Ника finalises).
 Captions are labels only: no «buy it there», no region switch, no hints where
@@ -17,11 +16,10 @@ to get a file, no links.
 
 from __future__ import annotations
 
-import enum
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 
-from .catalog import ACTION_NONE, ACTION_STORE, GROUP_REGION, GROUP_REMOVED, RestoreItem
+from .catalog import ACTION_STORE, GROUP_REGION, GROUP_REMOVED, RestoreItem
 
 
 from apprestore_core.region_probe import RegionStatus
@@ -63,6 +61,8 @@ def apply_statuses(items: Iterable[RestoreItem], statuses: Mapping[str, object])
             out.append(replace(item, group=GROUP_REGION, note=caption(status), store_status=status.value))
         elif item.group == GROUP_REMOVED and status is RegionStatus.DELISTED:
             out.append(replace(item, note=item.note or caption(status), store_status=status.value))
+        elif item.group == GROUP_REMOVED and status is RegionStatus.AVAILABLE:
+            out.append(replace(item, note=item.note or "В App Store"))
         elif item.group == GROUP_REMOVED and status is RegionStatus.UNKNOWN:
             out.append(replace(item, note=item.note or caption(status)))
         else:

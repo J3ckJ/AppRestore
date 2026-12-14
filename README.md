@@ -5,9 +5,11 @@
 <h1 align="center">AppRestore</h1>
 
 > [!CAUTION]
-> **Новые входы в Apple Account пока на проверке.** Есть сообщение о блокировке после попытки входа с кодом подтверждения; причину и связь с AppRestore пока не подтвердили. Сообщений о блокировках при использовании уже сохранённых сессий мы не получали. До окончания проверки не рекомендуем входить заново через AppRestore.
+> **До выяснения причин сообщения о блокировке избегайте нового входа в Apple Account.** Причина ограничения неизвестна. Прекратите попытки при запросе проверки личности, блокировке или повторяющихся запросах кода. Для установки сохранённого IPA локальный вход в AppRestore не нужен.
 >
-> **New Apple Account sign-ins are under review.** We have not received reports of lockouts while using existing sessions. Please avoid signing in again through AppRestore while we investigate.
+> **Windows 0.4.1 и старше.** Сохраните проверенную копию своих IPA и документов вне папки программы. Не запускайте встроенную замену папки. Распакуйте новый архив в отдельную пустую папку и сохраните прежнюю.
+>
+> **New Apple Account sign-ins are under review.** Avoid signing in again. On Windows, back up personal files outside the application directory before upgrading manually.
 
 <p align="center">
   Возвращает на iPhone сгруженные и удалённые приложения.<br>
@@ -36,15 +38,13 @@ App Store кнопки «Загрузить» уже нет: приложени�
 - **Свои файлы IPA**: если у вас сохранён файл приложения, его можно
   поставить на телефон.
 
-Всё работает на вашем компьютере. Нужны кабель USB и ваш Apple ID. Защита
-приложений (DRM) не обходится: ставится только то, на что у вашего Apple ID
-есть право.
+Программа запускается на вашем компьютере. Вход в Apple ID нужен для запросов к покупкам и загрузкам магазина. iOS проверяет право на установку и может отказать даже при наличии локального файла.
 
 ![Главный экран AppRestore](docs/screenshots/overview.png)
 
 ## Скачать
 
-Все файлы лежат на странице
+В этой ветке описана подготовка следующего выпуска. В опубликованной 0.4.1 этих изменений нет. Проверяйте номер версии и имена файлов на странице
 [последнего выпуска](https://github.com/J3ckJ/AppRestore/releases/latest).
 Есть две версии, выберите одну.
 
@@ -55,7 +55,7 @@ App Store кнопки «Загрузить» уже нет: приложени�
 
 | Система | Файл |
 |---|---|
-| Windows 10/11 (64 бит) | [AppRestore-GUI-Windows.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-Windows.zip) |
+| Windows 10/11 (64 бит) | [AppRestore-GUI-Windows-safe.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-Windows-safe.zip) |
 | macOS на Apple Silicon (M1 и новее) | [AppRestore-GUI-macOS.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-macOS.zip) |
 | macOS на Intel | [AppRestore-GUI-macOS-Intel.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-macOS-Intel.zip) |
 
@@ -85,8 +85,7 @@ App Store кнопки «Загрузить» уже нет: приложени�
 | macOS на Apple Silicon | [AppRestore-CLI-macOS.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-CLI-macOS.zip) |
 | macOS на Intel | [AppRestore-CLI-macOS-Intel.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-CLI-macOS-Intel.zip) |
 
-На macOS сборка подписана ad-hoc: перед первым запуском выполните
-`xattr -dr com.apple.quarantine AppRestore-CLI`.
+Сборка для macOS имеет локальную подпись ad hoc. Подписи Developer ID и нотариального заверения пока нет. При предупреждении ОС проверьте происхождение архива до запуска.
 
 Контрольные суммы SHA-256 всех файлов лежат в
 [SHA256SUMS.txt](https://github.com/J3ckJ/AppRestore/releases/latest/download/SHA256SUMS.txt).
@@ -105,20 +104,10 @@ App Store кнопки «Загрузить» уже нет: приложени�
 
 ### Windows
 
-1. Скачайте [AppRestore-GUI-Windows.zip](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-Windows.zip).
-2. Распакуйте архив в свою папку, например `C:\Users\<вы>\AppRestore`.
-   Не кладите программу в `Program Files`: оттуда не работает обновление в
-   один клик, у программы нет прав заменить свои файлы.
-3. Проверьте, что архив не подменён. Сборка не подписана для Windows,
-   поэтому система её не знает и проверить её можете только вы. В PowerShell
-   выполните `Get-FileHash -Algorithm SHA256 .\AppRestore-GUI-Windows.zip` и
-   сравните результат со строкой этого файла в
-   [SHA256SUMS.txt](https://github.com/J3ckJ/AppRestore/releases/latest/download/SHA256SUMS.txt).
-   Если не совпадает, не запускайте программу.
-4. Запустите `AppRestore.exe`. Если появится синее окно Windows SmartScreen
-   «Система Windows защитила ваш компьютер», нажмите **Подробнее**, затем
-   **Выполнить в любом случае**. Окно появляется потому, что у программы нет
-   подписи издателя.
+1. Скачайте `AppRestore-GUI-Windows-safe.zip` из выпуска с исправлениями.
+2. Выполните `Get-FileHash -Algorithm SHA256 .\AppRestore-GUI-Windows-safe.zip`. Сверьте результат с `SHA256SUMS.txt` из того же выпуска. Дополнительно проверьте происхождение архива по инструкции ниже.
+3. Распакуйте проверенный файл в отдельную пустую папку, например `%USERPROFILE%\Apps\AppRestore`. Оставьте библиотеку `%USERPROFILE%\AppRestore\ipas` и прежнюю папку на месте.
+4. Откройте `AppRestore.exe`. При несовпадении суммы или источника остановитесь.
 
 ### macOS
 
@@ -131,23 +120,14 @@ App Store кнопки «Загрузить» уже нет: приложени�
    (для Intel подставьте имя `AppRestore-GUI-macOS-Intel.zip`) и сравните результат со строкой этого файла в
    [SHA256SUMS.txt](https://github.com/J3ckJ/AppRestore/releases/latest/download/SHA256SUMS.txt).
    Если не совпадает, не открывайте программу.
-3. Откройте архив и перенесите `AppRestore.app` в папку «Программы».
-4. При первом запуске macOS скажет, что не может проверить программу, и не
-   откроет её. Откройте «Системные настройки», раздел «Конфиденциальность и
-   безопасность», прокрутите вниз и нажмите **Всё равно открыть** рядом с
-   AppRestore. В старых версиях macOS можно вместо этого щёлкнуть по программе
-   правой кнопкой мыши и выбрать **Открыть**.
+3. Распакуйте архив в новую папку, оставьте прежнюю копию до проверки новой. При предупреждении Gatekeeper проверьте происхождение загрузки.
 
 ### Как пользоваться
 
-1. Подключите iPhone кабелем, разблокируйте его и нажмите **Доверять**.
-2. Откройте AppRestore. На экране «Обзор» появится ваш телефон.
-3. Откройте раздел **Apple ID** и войдите. Если Apple пришлёт код, введите его
-   в том же окне. Пароль программа не сохраняет.
-4. Раздел **Сгруженные**: отметьте приложения и нажмите **Восстановить**.
-   Экран телефона лучше держать разблокированным.
-5. Раздел **Найти и поставить**: введите название, ссылку или номер
-   приложения в App Store, отметьте нужное и нажмите **Скачать и установить**.
+1. Подключите iPhone кабелем, разблокируйте и подтвердите доверие своему компьютеру.
+2. Проверьте выбранное устройство. Откройте **Файлы IPA** для локальной установки.
+3. Для сгруженных приложений отметьте нужные строки вручную. При неопределённом результате проверьте состояние приложения на iPhone до следующего запуска.
+4. Действие **Найти другое приложение** открывает поиск. Для ручного ввода ID используйте **Восстановить из истории**. Сверьте название, ID и аккаунт перед подтверждением.
 
 ![Поиск и установка приложения](docs/screenshots/install.png)
 
@@ -157,65 +137,50 @@ App Store кнопки «Загрузить» уже нет: приложени�
 версии: скачанная версия может отличаться, а данные приложения с телефона
 не копируются.
 
-Галочка **«Получить бесплатно в App Store на ваш Apple ID»** нужна, если
-бесплатного приложения ещё не было на вашем Apple ID. Тогда программа сначала
-получит его в App Store на ваш аккаунт, как кнопка «Загрузить» в магазине.
-По умолчанию галочка выключена. Платные приложения так не ставятся.
+Файл IPA может содержать email Apple ID и данные лицензии. Не отправляйте его в поддержку и не публикуйте.
 
-Если телефон не виден, откройте раздел **Проверки**: там видно, чего не хватает.
+По умолчанию новые лицензии не запрашиваются. Добавление бесплатного приложения на аккаунт является отдельной транзакцией. Оно требует вашего явного разрешения и подтверждённой нулевой цены для магазина активного аккаунта. При неопределённом ответе сначала проверьте покупки в App Store. Экспорт IPA не даёт согласия на новую лицензию.
 
 ### Обновление
 
-«Настройки» → **Проверить обновления**. Программа покажет, что нового, и
-спросит разрешения. После нажатия **Обновить** она скачает новую версию,
-проверит её контрольную сумму, закроется, заменит себя и запустится снова.
-Если новая версия не запустится, вернётся прежняя.
+Откройте **Настройки → Проверить обновления**. Кнопка **Скачать и проверить** сохраняет проверенный архив в новой подпапке «Загрузок». При отсутствии признака неизменяемости выпуска или нужных хешей доступна ссылка на страницу выпуска. Программа не заменяет свои файлы и не удаляет старую папку. Завершите текущие задачи и установите новую копию отдельно.
 
-Обновление в один клик не работает, если программа лежит в `Program Files`
-(Windows) или в другой папке, куда нельзя писать без прав администратора. В
-этом случае скачайте новый архив со страницы выпуска и замените папку вручную.
+SHA‑256 проверяет совпадение байтов. Если хеш и архив взяты из одного места, этого недостаточно для проверки издателя. Для новых сборок с GitHub Artifact Attestations можно проверить подпись сборочного процесса. Замените имя файла на скачанное.
+
+```bash
+gh attestation verify AppRestore-GUI-Windows-safe.zip --repo J3ckJ/AppRestore --signer-workflow J3ckJ/AppRestore/.github/workflows/release.yml
+```
+Проверьте, что указанный в результате тег соответствует нужному выпуску. Доверие к репозиторию и его workflow остаётся необходимым.
 
 ## Установка терминальной версии
 
 Установщик скачивает архив с исходным кодом нужной версии, сверяет его
 контрольную сумму SHA-256 и ставит AppRestore только для вашего пользователя,
-без прав администратора. Вместе с ним ставится проверенный **ipatool 2.8.1**.
+без прав администратора. В подготовленном выпуске используется ipatool 2.8.1-apprestore.2.
 
-### Windows (одна строка в PowerShell)
+Сначала скачайте установщик и `SHA256SUMS.txt` из одного выпуска. Сверьте хеш, проверьте сборку через `gh attestation verify`, прочитайте скрипт и только затем запустите скачанный файл.
+
+#### Windows
 
 ```powershell
-irm https://github.com/J3ckJ/AppRestore/releases/latest/download/install.ps1 | iex
-apprestore
+Get-FileHash -Algorithm SHA256 .\install.ps1
+gh attestation verify install.ps1 --repo J3ckJ/AppRestore --signer-workflow J3ckJ/AppRestore/.github/workflows/release.yml
 ```
 
-### macOS (одна строка в «Терминале»)
+После проверки выполните `.\install.ps1`, затем `apprestore`.
+
+#### macOS
 
 ```bash
-curl -fsSL https://github.com/J3ckJ/AppRestore/releases/latest/download/install.sh | /bin/bash && export PATH="$HOME/.local/bin:$PATH"
-apprestore
+shasum -a 256 install.sh
+gh attestation verify install.sh --repo J3ckJ/AppRestore --signer-workflow J3ckJ/AppRestore/.github/workflows/release.yml
 ```
 
-### Сначала посмотреть установщик и проверить сумму
-
-**Windows:**
-
-```powershell
-$installer = Join-Path $env:TEMP "apprestore-install.ps1"
-Invoke-WebRequest `
-  -Uri "https://github.com/J3ckJ/AppRestore/releases/latest/download/install.ps1" `
-  -OutFile $installer
-Get-FileHash -Algorithm SHA256 -LiteralPath $installer
-notepad $installer
-& $installer
-apprestore
-```
-
-Сверьте сумму с `SHA256SUMS.txt` того же выпуска.
-
-**macOS:** скачайте `install.sh` и `SHA256SUMS.txt` со страницы выпуска,
-проверьте `shasum -a 256 install.sh`, прочитайте скрипт и запустите его.
+После проверки выполните `/bin/bash install.sh`, затем `export PATH="$HOME/.local/bin:$PATH"` и `apprestore`.
 
 ### Из исходного кода выпуска
+
+Используйте именно проверенный `AppRestore-<версия>-source.zip` с заполненными хешами ipatool. Для разработки из Git см. [запуск из исходников](docs/RUN-FROM-SOURCE.md). Поддерживаемые версии Python для CLI — 3.11–3.13.
 
 ```powershell
 .\install-windows.ps1
@@ -249,7 +214,6 @@ apprestore doctor
 apprestore devices
 apprestore offloaded
 apprestore missing
-apprestore auth --email you@example.com
 apprestore search "название"
 apprestore download com.example.app
 apprestore download --store-id 1234567890
@@ -259,9 +223,7 @@ apprestore restore-missing
 apprestore restore-missing --store-id 1234567890
 ```
 
-Флаг `--acquire-license` разрешает получить бесплатное приложение на ваш
-Apple ID (`ipatool --purchase`). Без него программа ничего не получает в
-магазине сама.
+Флаг `--acquire-license` означает явное согласие получить бесплатное приложение на конкретный Apple ID. Используйте его только для выбранных приложений после проверки аккаунта. Для обычной загрузки своих покупок этот флаг не нужен. Значение явного `--email` может попасть в историю оболочки. По умолчанию при входе адрес запрашивается интерактивно.
 
 На Windows драйвер Apple для USB ставится командой `apprestore setup`, если
 `apprestore doctor` его не находит.
@@ -274,50 +236,29 @@ Apple ID (`ipatool --purchase`). Без него программа ничего
 Windows нужен драйвер Apple для USB: поставьте приложение «Устройства Apple»
 (Apple Devices) или iTunes, либо выполните `apprestore setup`.
 
-**Apple просит код.** Это обычная двухфакторная защита. В графической версии
-после пароля появится поле для кода из 6 цифр, в терминальной код вводится там
-же, где пароль. Вводите самый свежий код: код от прошлой попытки Apple не
-примет и завершит вход. Если код не пришёл, не входите заново несколько раз
-подряд, Apple может перестать присылать коды. Возьмите код на iPhone:
-«Настройки» → ваше имя → «Вход и безопасность» → «Получить код проверки».
-AppRestore не записывает пароль и код в журнал.
+**Apple просит код.** Подтверждайте только собственный запрос. При неожиданном запросе, отклонённом коде или ограничении аккаунта остановитесь. Узнайте статус в штатном интерфейсе Apple.
 
-**Спрашивают «пароль связки ключей».** Это не пароль Apple ID. Его спрашивает
-ipatool на Windows, чтобы зашифровать сохранённый вход. Придумайте его при
-первом входе и вводите тот же при следующих. Графическая версия спрашивает
-его один раз при запуске.
+**Пароль связки ключей** защищает локальное хранилище ipatool. Для файловой связки используется один пароль на компьютерный профиль. Служебное состояние устройства сохраняется после выхода. При смене аккаунта используйте прежний пароль связки и не вводите вместо него пароль Apple ID.
 
-**Первый вход в Apple ID долго молчит.** При первом входе ipatool скачивает
-служебный компонент. Подождите несколько минут.
+При первом входе ipatool может скачать библиотеку Unicorn и системные компоненты Apple. Повторять попытку при задержке не нужно.
 
 **Приложения больше нет в App Store.** Если оно было на вашем Apple ID, часто
 помогает поиск по номеру приложения или по ссылке на его страницу. Иначе
 нужен свой сохранённый файл IPA.
 
-**Поиск удалённых приложений по названию.** Если App Store, ваши покупки и
-встроенный список ничего не нашли, AppRestore ищет приложение в публичном
-архиве. Поиск удалённых приложений идёт через публичный архив Internet Archive
-(web.archive.org). Туда отправляется только текст запроса, ваш Apple ID — нет.
-Выключить это можно в «Настройках», переключатель «Искать в архиве».
+**Поиск в архиве** отключён по умолчанию. Переключатель «Искать в архиве» разрешает передачу преобразованного текста запроса и страны в Internet Archive. Отдельно разработчики могут включить поиск через IPA Filezone и веб-поисковики переменной `APPRESTORE_EXTERNAL_SEARCH=1`. Для запроса значка сайта у Google используется `APPRESTORE_EXTERNAL_ICONS=1`. Не вставляйте личные данные в поиск.
 
-**Ошибка сети при входе.** Проверьте подключение к интернету и попробуйте ещё
-раз. Если вы выходите в сеть через прокси, AppRestore использует системные
-настройки; явные `HTTP_PROXY` и `HTTPS_PROXY` всегда важнее.
+**Сеть.** Указывайте явный `HTTPS_PROXY` для обязательного HTTPS-прокси. Проверяйте исключения `NO_PROXY`. ipatool учитывает поддерживаемые настройки системного прокси. Не все сценарии автоматической настройки ОС доступны дочерним процессам.
 
 ## Безопасность и приватность
 
-- пароль Apple ID, код и пароль связки ключей не передаются в параметрах
-  командной строки и не записываются в журнал;
-- в репозиторий и выпуски не попадают ваши IPA, резервные копии и данные
-  телефона;
-- на компьютере остаются: сама программа, служебные файлы ipatool, папка с
-  файлами IPA и небольшой список найденных номеров приложений;
-- получить приложение в App Store на ваш Apple ID программа может только с
-  вашего разрешения (галочка в окне или флаг `--acquire-license`);
-- не прикладывайте к сообщениям об ошибке файлы IPA, UDID, почту, пароли и
-  полные журналы.
+- Вход выполняет комплектный ipatool. В GUI секреты проходят через память приложения и псевдотерминал. Сеанс и cookies хранятся в связке ключей. Переход старых записей происходит при их открытии. Неоткрытые старые резервные копии могут всё ещё содержать сохранённый пароль.
+- Проверка текущей сессии и чтение истории могут обращаться к Apple. Новый вход требует действий пользователя. История может быть неполной. Отсутствие приложения в списке не доказывает отсутствие лицензии.
+- Каталог и значки запрашиваются по сети. Локально могут остаться метаданные аккаунтов и устройств, кэш покупок, журнал получения лицензий и личные IPA.
+- Выход очищает локальную сессию. Он не отзывает все сеансы Apple на других устройствах. Подробнее см. [SECURITY.md](SECURITY.md).
+- Не прикладывайте к сообщениям об ошибке IPA, UDID, email, пароли и полные журналы.
 
-Подробнее: [SECURITY.md](./SECURITY.md).
+При удалении Windows CLI данные сохраняются по умолчанию. `uninstall-windows.ps1` принимает отдельные ключи `-PurgeUserData` для профиля AppRestore, `-PurgeIpas` для штатной библиотеки и `-PurgeIpaToolData` для общих данных ipatool. Сначала используйте `-WhatIf`. Пользовательские каталоги проверьте отдельно.
 
 ## Ограничения
 
@@ -352,43 +293,8 @@ AppRestore распространяется по лицензии [GNU GPL v3](.
 - как выпускать новую версию: [docs/RELEASING.md](./docs/RELEASING.md);
 - история изменений: [CHANGELOG.md](./CHANGELOG.md).
 
-В каждом выпуске десять файлов: программа с окном `AppRestore-GUI-Windows.zip`,
-`AppRestore-GUI-macOS.zip`, `AppRestore-GUI-macOS-Intel.zip`; готовая
-терминальная версия `AppRestore-CLI-Windows.zip`, `AppRestore-CLI-macOS.zip`,
-`AppRestore-CLI-macOS-Intel.zip`; установщики `install.ps1`, `install.sh`;
-`AppRestore-<версия>-source.zip` и `SHA256SUMS.txt`.
-
----
+В новом формате выпуска к архивам, установщикам и контрольным суммам добавлены три архива ipatool. Процесс описан в [инструкции по выпуску](docs/RELEASING.md).
 
 ## English summary
 
-**AppRestore** brings offloaded or deleted apps back to an iPhone over USB from
-Windows or macOS, using your own Apple ID and the verified **ipatool 2.8.1**.
-It does not bypass DRM.
-
-Download from
-[the latest release](https://github.com/J3ckJ/AppRestore/releases/latest):
-
-- **Desktop app (no command line):**
-  [Windows](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-Windows.zip),
-  [macOS, Apple Silicon](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-macOS.zip),
-  [macOS, Intel](https://github.com/J3ckJ/AppRestore/releases/latest/download/AppRestore-GUI-macOS-Intel.zip).
-  Both builds are unsigned (and not notarized by Apple), so first compare the
-  archive's SHA-256 (`Get-FileHash` on Windows, `shasum -a 256` on macOS) with
-  [SHA256SUMS.txt](https://github.com/J3ckJ/AppRestore/releases/latest/download/SHA256SUMS.txt).
-  Then on Windows click **More info**, then **Run anyway**; on macOS open
-  System Settings, Privacy & Security, and click **Open Anyway**.
-- **Terminal version:**
-
-```powershell
-irm https://github.com/J3ckJ/AppRestore/releases/latest/download/install.ps1 | iex
-```
-
-```bash
-curl -fsSL https://github.com/J3ckJ/AppRestore/releases/latest/download/install.sh | /bin/bash
-```
-
-Then run `apprestore`, trust the computer on the phone, use menu item **A** to
-sign in, **1** for offloaded apps, **2** for fully removed apps. Passwords stay
-inside interactive `ipatool`; AppRestore does not put them on argv. See
-`apprestore --help` and [SECURITY.md](./SECURITY.md).
+AppRestore restores apps on your iPhone over USB from eligible App Store downloads or your own IPA files. Avoid a new Apple Account sign-in while the lockout report is under review. Check the exact release tag, SHA-256 and build attestation before running any download. Keep personal IPAs and your previous installation until you have verified the upgrade. IPA files may contain your email address and license information.

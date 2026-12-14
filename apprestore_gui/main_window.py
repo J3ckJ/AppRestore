@@ -4,14 +4,13 @@ import html
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QEvent
-from PySide6.QtGui import QColor, QBrush, QFont, QIcon, QPixmap
+from PySide6.QtCore import Qt, QSize, QTimer, Signal
+from PySide6.QtGui import QColor, QBrush, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -22,7 +21,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSizePolicy,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -34,7 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from apprestore_core import __version__ as APP_VERSION
-from apprestore_core.models import MissingApp, OffloadedApp
+from apprestore_core.account_state import LOGIN_NOTICE, session_lock
+from apprestore_core.models import MissingApp
 from apprestore_gui import demo
 from apprestore_gui.export_dialog import ExportFromDeviceDialog
 from apprestore_gui.auth_pty import (
@@ -498,6 +497,8 @@ class MainWindow(QMainWindow):
         if self._device is not None:
             self._apply_devices([self._device])
         self._sync_auth_entry()
+        if session == "in":
+            self._note_signed_in_account(from_unlock=True)
         if session == "locked" and not self.service.keychain_ready():
             QTimer.singleShot(0, self._ask_keychain_passphrase)
 
@@ -515,19 +516,12 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
-        title = QLabel("Откройте связку один раз" if saved_account else "Пароль для новой связки")
+        title = QLabel("Откройте связку один раз" if saved_account else "Пароль локальной связки")
         title.setStyleSheet("font-size:15px;font-weight:650;border:none;")
-        if saved_account:
-            explanation = (
-                "Это не пароль Apple ID. ipatool спрашивает его у каждого своего запуска. "
-                "Введите его здесь один раз — дальше AppRestore подставит его сам, без чёрного окна."
-            )
-        else:
-            explanation = (
-                "Сохранённого входа нет: он удалён при выходе. Это не пароль Apple ID. "
-                "ipatool зашифрует этим паролем новый вход. Введите его один раз — "
-                "дальше AppRestore подставит его сам, без чёрного окна."
-            )
+        explanation = (
+            "Это не пароль Apple ID. Если входили здесь раньше, используйте прежний пароль связки "
+            "даже после выхода или при смене аккаунта. При первом входе задайте надёжный пароль."
+        )
         text = QLabel(explanation)
         text.setWordWrap(True)
         text.setStyleSheet(f"color:{MUTED};font-weight:400;border:none;")
@@ -551,9 +545,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
 
         def close_dialog() -> None:
+            edit.clear()
             self._keychain_dialog = None
 
         def finish(result: object) -> None:
+            if self._keychain_dialog is not dialog:
+                return
             auth = result if isinstance(result, AuthResult) else AuthResult(False, "Не удалось открыть связку.")
             if auth.ok:
                 self.service.remember_keychain_passphrase(
@@ -563,6 +560,7 @@ class MainWindow(QMainWindow):
                 if auth.session_open:
                     self._apple_session = "in"
                     self._apple_signed_in = True
+                    self._note_signed_in_account(from_unlock=True)
                 else:
                     self._apple_session = "out"
                     self._apple_signed_in = False
@@ -582,7 +580,7 @@ class MainWindow(QMainWindow):
             open_button.setEnabled(True)
             later.setEnabled(True)
             edit.setFocus()
-            edit.selectAll()
+            edit.clear()
             status.setText(auth.message or "Не удалось открыть связку.")
 
         def submit() -> None:
@@ -590,6 +588,13 @@ class MainWindow(QMainWindow):
             if not secret:
                 status.setText("Введите пароль связки ключей.")
                 edit.setFocus()
+                return
+            if self._auth_job is not None:
+                # The active login owns the keychain lock and is waiting for
+                # this value. A second auth info process would deadlock.
+                self.service.remember_keychain_passphrase(secret, session_open=False)
+                edit.clear()
+                dialog.accept()
                 return
             edit.setEnabled(False)
             open_button.setEnabled(False)
@@ -603,7 +608,7 @@ class MainWindow(QMainWindow):
                 dialog,
                 lambda: unlock_keychain(secret),
                 on_finished=finish,
-                on_failed=lambda message: finish(AuthResult(False, message)),
+                on_failed=lambda _message: finish(AuthResult(False, "Не удалось открыть связку.")),
             )
 
         open_button.clicked.connect(submit)
@@ -1667,9 +1672,7 @@ class MainWindow(QMainWindow):
         page, layout, meta = self._page_shell("Apple ID")
         meta.setText("не вошли")
         meta.setStyleSheet(f"color:{WARN};font-size:12px;font-weight:600;border:none;")
-        lead = QLabel(
-            "Сначала почта и пароль. Поле кода появится только если Apple попросит его после входа."
-        )
+        lead = QLabel(LOGIN_NOTICE)
         lead.setWordWrap(True)
         lead.setStyleSheet(f"color:{MUTED};font-weight:400;border:none;")
         layout.addWidget(lead)
@@ -1689,7 +1692,7 @@ class MainWindow(QMainWindow):
 
         field("Email", "auth_email", placeholder="you@example.com")
         field("Пароль", "auth_password", password=True)
-        field("Код из сообщения", "auth_code", placeholder="6 цифр из сообщения Apple")
+        field("Код из сообщения", "auth_code", password=True, placeholder="6 цифр из сообщения Apple")
         for name in ("auth_email", "auth_password", "auth_code"):
             page.findChild(QLineEdit, name).returnPressed.connect(self._login)
         self._sync_code_field(page)
@@ -1828,8 +1831,8 @@ class MainWindow(QMainWindow):
             self._set_auth_status("В демо-режиме вход в Apple ID не выполняется.", WARN)
             return
         if self._auth_phase == "need_code":
-            if not code:
-                self._set_auth_status("Введите код из сообщения Apple.", WARN)
+            if len(code) != 6 or not code.isascii() or not code.isdigit():
+                self._set_auth_status("Введите 6 цифр из сообщения Apple.", WARN)
                 self._mark_auth_field("auth_code")
                 return
             if self._auth_job is None:
@@ -1837,6 +1840,7 @@ class MainWindow(QMainWindow):
                 self._set_auth_status("Вход уже завершился. Нажмите «Войти» ещё раз.", WARN)
                 return
             self._auth_job.submit("code", code)
+            code_edit.clear()
             self._auth_phase = "running"
             self._auth_login.setEnabled(False)
             self._auth_login.setText("Входим…")
@@ -1894,6 +1898,7 @@ class MainWindow(QMainWindow):
                 edit.setEnabled(False)
         self._set_auth_status(button_text, MUTED)
         self.log("вход  запрос отправлен")
+        self._clear_auth_fields()
         job = AppleLogin(email, password, code, passphrase)
         job.output.connect(self._on_auth_output)
         job.status.connect(self._on_auth_status)
@@ -1950,9 +1955,21 @@ class MainWindow(QMainWindow):
                 self._set_auth_status("Пароль связки отправлен.", MUTED)
                 self._mark_auth_field(None)
 
+    def _clear_auth_fields(self, *, include_email: bool = False) -> None:
+        page = getattr(self, "pages", {}).get("account")
+        if page is not None:
+            for name in ("auth_password", "auth_code", "auth_email") if include_email else ("auth_password", "auth_code"):
+                edit = page.findChild(QLineEdit, name)
+                if edit is not None:
+                    edit.clear()
+
     def _on_auth_done(self, result: object) -> None:
+        self._clear_auth_fields()
         auth = result if isinstance(result, AuthResult) else AuthResult(False, "Вход завершился без ответа.")
         self._auth_job = None
+        if not auth.ok:
+            self.service.clear_keychain_passphrase()
+            self._apple_signed_in = False
         if not auth.ok and "связки" in auth.message:
             self._apple_session = "locked"
             self._apple_signed_in = False
@@ -1973,14 +1990,9 @@ class MainWindow(QMainWindow):
                 self.refresh_overview_meta()
             return
         self._reset_auth_buttons()
-        page = self.pages["account"]
-        if auth.ok:
+        if auth.ok and auth.session_open:
             self._apple_session = "in"
             self._apple_signed_in = True
-            for name in ("auth_password", "auth_code"):
-                edit = page.findChild(QLineEdit, name)
-                if edit is not None:
-                    edit.clear()
             self._set_code_field_visible(False)
             self._set_auth_status(auth.message, OK)
             self.log("ok  вход выполнен")
@@ -1995,17 +2007,18 @@ class MainWindow(QMainWindow):
         self.log("err  " + auth.message)
 
     def _cancel_login(self) -> None:
+        self._clear_auth_fields()
         job = self._auth_job
         if job is not None:
             job.cancel()
         self._set_auth_status("Останавливаем вход…", MUTED)
 
-    def _note_signed_in_account(self) -> None:
+    def _note_signed_in_account(self, *, from_unlock: bool = False) -> None:
         """Another Apple ID than the cached one → its purchase list is deleted."""
 
         email_edit = self.pages["account"].findChild(QLineEdit, "auth_email")
         email = email_edit.text().strip() if email_edit is not None else ""
-        if "@" in email:
+        if "@" in email and not from_unlock:
             self._note_account_quietly(email)
             return
         # A saved keychain was opened without typing the email: ask ipatool
@@ -2023,7 +2036,7 @@ class MainWindow(QMainWindow):
 
     def _note_account_quietly(self, email: object) -> None:
         text = str(email or "").strip()
-        if "@" not in text:
+        if "@" not in text or not getattr(self, "_apple_signed_in", True):
             return
         try:
             self.service.note_account(text)
@@ -2031,13 +2044,22 @@ class MainWindow(QMainWindow):
             pass
 
     def _revoke(self) -> None:
+        MainWindow._clear_auth_fields(self, include_email=True)
         if self._auth_job is not None:
-            self._auth_job.cancel()
+            self._set_auth_status("Сначала завершите или отмените вход.", WARN)
+            return
         try:
-            self.service.revoke()
-        except Exception as exc:
-            self._set_auth_status(str(exc), BAD)
-            self.log("err  " + str(exc))
+            with session_lock(blocking=False):
+                self.service.revoke()
+        except BlockingIOError:
+            self._set_auth_status("Дождитесь завершения текущего запроса перед выходом.", WARN)
+            return
+        except Exception:
+            self._apple_signed_in = False
+            self._apple_session = "out"
+            self.service.clear_keychain_passphrase()
+            self._set_auth_status("Выход выполнен не полностью. Проверьте сессию и повторите выход.", BAD)
+            self.log("err  не удалось завершить выход")
             return
         self._apple_signed_in = False
         self._apple_session = "out"
@@ -2097,7 +2119,7 @@ class MainWindow(QMainWindow):
         updates = QComboBox()
         updates.addItems(["Спрашивать о новой версии", "Только вручную"])
         layout.addWidget(updates)
-        note = QLabel("Обновление ставится с проверкой целостности файла.")
+        note = QLabel("Архив проверяется по SHA-256. Установите его вручную в отдельную папку.")
         note.setStyleSheet(f"color:{MUTED};font-size:11.5px;font-weight:400;border:none;")
         layout.addWidget(note)
         save = QPushButton("Сохранить")
@@ -2125,6 +2147,9 @@ class MainWindow(QMainWindow):
     def check_updates(self) -> None:
         from apprestore_gui import updater
 
+        if self._auth_phase != "idle":
+            self.update_status.setText("Завершите вход и повторите проверку.")
+            return
         self.update_check_button.setEnabled(False)
         self.update_status.setText("Проверяю новую версию на GitHub…")
         self._update_thread = run_in_thread(
@@ -2136,7 +2161,6 @@ class MainWindow(QMainWindow):
 
     def _on_update_check_failed(self, message: str) -> None:
         self.update_check_button.setEnabled(True)
-        self.update_check_button.setEnabled(True)
         self.update_status.setText(
             "Не удалось проверить обновления. Проверьте интернет и повторите."
         )
@@ -2144,6 +2168,9 @@ class MainWindow(QMainWindow):
 
     def _on_update_checked(self, info: Any) -> None:
         self.update_check_button.setEnabled(True)
+        if self._auth_phase != "idle":
+            self.update_status.setText("Завершите вход и повторите проверку.")
+            return
         if not info.newer:
             self.update_status.setText(
                 f"У вас последняя версия ({info.current}). На GitHub сейчас {info.latest}."

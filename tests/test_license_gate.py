@@ -9,9 +9,14 @@ from pathlib import Path
 
 import pytest
 
+from apprestore_core.license_gate import (
+    LICENSE_NOTICE,
+    LicenseDenied,
+    run_with_free_license,
+)
 from apprestore_core.license_guard import read_counts
+from apprestore_core.service import DownloadLicenseMissing
 from apprestore_core.tools import ToolUnavailable
-from apprestore_core.license_gate import LICENSE_NOTICE, LicenseDenied, run_with_free_license
 
 STORE = "1234567890"
 MISSING = (
@@ -31,6 +36,12 @@ class Tools:
     def account_country(self) -> str:
         return self.country
 
+    def ipatool_auth_info(self):
+        return {"email": "buyer@example.invalid", "countryCode": self.account_country()}
+
+    def license_preflight(self):
+        return None
+
     def purchase_license(self, store_id: str, *, grant: object) -> dict:
         from apprestore_core.purchase_grant import require_grant
 
@@ -39,7 +50,7 @@ class Tools:
         if self.error is not None:
             raise self.error
         if not self.purchase_ok:
-            raise ToolUnavailable("failed to purchase app")
+            raise ToolUnavailable("failed to purchase app: paid app")
         self.licensed = True
         return {"success": True}
 
@@ -61,7 +72,7 @@ class Download:
             if self.fail_after_license:
                 raise RuntimeError("store=1 without --purchase: net/http: TLS handshake timeout")
             return "installed"
-        raise RuntimeError(MISSING)
+        raise DownloadLicenseMissing(MISSING)
 
 
 class Lookup:
@@ -93,7 +104,7 @@ def _entries(journal: Path) -> list[dict]:
 def test_owned_app_never_looks_up_or_purchases(tmp_path: Path) -> None:
     tools, lookup = Tools(), Lookup()
     download = Download(tools, owned=True)
-    assert run_with_free_license(STORE, download, tools=tools, lookup=lookup, journal=tmp_path / "j") == "installed"
+    assert run_with_free_license(STORE, download, tools=tools, acquire=True, lookup=lookup, journal=tmp_path / "j") == "installed"
     assert download.calls == 1 and lookup.calls == [] and tools.purchases == []
     assert not (tmp_path / "j").exists()
 
@@ -104,7 +115,7 @@ def test_free_app_purchase_then_plain_download_and_journal(tmp_path: Path) -> No
     download = Download(tools)
     notes: list[str] = []
     result = run_with_free_license(
-        STORE, download, tools=tools, lookup=lookup, journal=journal, notify=notes.append
+        STORE, download, tools=tools, acquire=True, lookup=lookup, journal=journal, notify=notes.append
     )
     assert result == "installed"
     assert tools.purchases == [STORE]
@@ -124,7 +135,7 @@ def test_unknown_account_country_refuses_purchase_without_guessing(tmp_path: Pat
     tools, lookup = Tools(country=""), Lookup(0)
     journal = tmp_path / "j"
     with pytest.raises(LicenseDenied) as caught:
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=lookup, journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=lookup, journal=journal)
     assert "страну аккаунта" in str(caught.value)
     assert "обновите ipatool" in str(caught.value).casefold()
     assert lookup.calls == [] and tools.purchases == []
@@ -138,13 +149,13 @@ def test_account_country_error_also_refuses(tmp_path: Path) -> None:
 
     tools, lookup = Broken(), Lookup(0)
     with pytest.raises(LicenseDenied):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=lookup, journal=tmp_path / "j")
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=lookup, journal=tmp_path / "j")
     assert lookup.calls == [] and tools.purchases == []
 
 
 def test_price_is_looked_up_only_in_the_account_country(tmp_path: Path) -> None:
     tools, lookup = Tools(country="us"), Lookup(0)
-    run_with_free_license(STORE, Download(tools), tools=tools, lookup=lookup, journal=tmp_path / "j")
+    run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=lookup, journal=tmp_path / "j")
     assert lookup.calls == [(STORE, ("us",))]
 
 
@@ -152,7 +163,7 @@ def test_default_lookup_has_no_fallback_list(monkeypatch: pytest.MonkeyPatch) ->
     from apprestore_core import catalog, license_gate
 
     seen: list[object] = []
-    monkeypatch.setattr(catalog, "lookup_itunes_offer", lambda sid, countries: seen.append(countries) or None)
+    monkeypatch.setattr(catalog, "lookup_itunes_offer", lambda sid, countries, explain: seen.append(countries) or None)
     assert license_gate.lookup_offer(STORE, ()) is None
     license_gate.lookup_offer(STORE, ("us",))
     assert seen == [("us",)]
@@ -161,7 +172,7 @@ def test_default_lookup_has_no_fallback_list(monkeypatch: pytest.MonkeyPatch) ->
 def test_app_missing_in_account_country_is_refused(tmp_path: Path) -> None:
     tools, lookup = Tools(country="ru"), Lookup(found=False)
     with pytest.raises(LicenseDenied, match="цену"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=lookup, journal=tmp_path / "j")
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=lookup, journal=tmp_path / "j")
     assert tools.purchases == []
 
 
@@ -170,7 +181,7 @@ def test_download_failure_after_purchase_updates_status_and_still_counts(tmp_pat
     tools = Tools()
     with pytest.raises(RuntimeError, match="TLS"):
         run_with_free_license(
-            STORE, Download(tools, fail_after_license=True), tools=tools, lookup=Lookup(0), journal=journal
+            STORE, Download(tools, fail_after_license=True), tools=tools, acquire=True, lookup=Lookup(0), journal=journal
         )
     first, amend = _entries(journal)  # append-only: the purchase line stays as written
     assert first["status"] == "acquired" and first["id"]
@@ -183,7 +194,7 @@ def test_download_failure_after_purchase_still_counts_once(tmp_path: Path) -> No
     tools = Tools()
     with pytest.raises(RuntimeError, match="TLS"):
         run_with_free_license(
-            STORE, Download(tools, fail_after_license=True), tools=tools, lookup=Lookup(0), journal=journal
+            STORE, Download(tools, fail_after_license=True), tools=tools, acquire=True, lookup=Lookup(0), journal=journal
         )
     assert read_counts(journal) == (1, 1)
 
@@ -192,7 +203,7 @@ def test_failed_purchase_is_not_journaled(tmp_path: Path) -> None:
     journal = tmp_path / "j.jsonl"
     tools = Tools(purchase_ok=False)
     with pytest.raises(ToolUnavailable):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert tools.purchases == [STORE]
     assert not journal.exists()
 
@@ -201,7 +212,7 @@ def test_failed_purchase_is_not_journaled(tmp_path: Path) -> None:
 def test_paid_app_is_refused_before_purchase(tmp_path: Path, price: object) -> None:
     tools = Tools()
     with pytest.raises(LicenseDenied, match="платное"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(price), journal=tmp_path / "j")
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(price), journal=tmp_path / "j")
     assert tools.purchases == []
     assert not (tmp_path / "j").exists()
 
@@ -210,7 +221,7 @@ def test_paid_app_is_refused_before_purchase(tmp_path: Path, price: object) -> N
 def test_unknown_price_is_refused(tmp_path: Path, price: object) -> None:
     tools = Tools()
     with pytest.raises(LicenseDenied, match="цену"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(price), journal=tmp_path / "j")
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(price), journal=tmp_path / "j")
     assert tools.purchases == []
 
 
@@ -220,7 +231,7 @@ def test_lookup_failure_is_refused(tmp_path: Path) -> None:
 
     tools = Tools()
     with pytest.raises(LicenseDenied):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=boom, journal=tmp_path / "j")
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=boom, journal=tmp_path / "j")
     assert tools.purchases == []
 
 
@@ -232,7 +243,7 @@ def test_daily_limit_of_five_counts_both_statuses(tmp_path: Path) -> None:
         handle.write(json.dumps({"time": now, "track_id": "2", "status": "acquired_download_failed"}) + "\n")
     tools = Tools()
     with pytest.raises(LicenseDenied, match="5/5"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert tools.purchases == []
 
 
@@ -240,7 +251,7 @@ def test_four_today_still_allows_the_fifth(tmp_path: Path) -> None:
     journal = tmp_path / "j.jsonl"
     _fill(journal, today=4)
     tools = Tools()
-    run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+    run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert tools.purchases == [STORE]
     assert read_counts(journal) == (5, 5)
 
@@ -250,7 +261,7 @@ def test_total_limit_of_fifteen_counts_bench_lines_too(tmp_path: Path) -> None:
     _fill(journal, old=15)
     tools = Tools()
     with pytest.raises(LicenseDenied, match="15/15"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert tools.purchases == []
 
 
@@ -269,11 +280,11 @@ def test_other_errors_are_not_a_reason_to_purchase(tmp_path: Path) -> None:
 
     tools, lookup = Tools(), Lookup(0)
     with pytest.raises(RuntimeError, match="TLS"):
-        run_with_free_license(STORE, attempt, tools=tools, lookup=lookup, journal=tmp_path / "j")
+        run_with_free_license(STORE, attempt, tools=tools, acquire=True, lookup=lookup, journal=tmp_path / "j")
     assert tools.purchases == [] and lookup.calls == []
 
 
-def test_temporary_unavailability_on_download_still_takes_a_free_license(tmp_path: Path) -> None:
+def test_temporary_unavailability_does_not_request_a_license(tmp_path: Path) -> None:
     tools = Tools()
 
     def attempt() -> str:
@@ -281,11 +292,9 @@ def test_temporary_unavailability_on_download_still_takes_a_free_license(tmp_pat
             return "installed"
         raise RuntimeError("store=1 without --purchase: item is temporarily unavailable")
 
-    assert (
-        run_with_free_license(STORE, attempt, tools=tools, lookup=Lookup(0), journal=tmp_path / "j.jsonl")
-        == "installed"
-    )
-    assert tools.purchases == [STORE]
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        run_with_free_license(STORE, attempt, tools=tools, acquire=True, lookup=Lookup(0), journal=tmp_path / "j.jsonl")
+    assert tools.purchases == []
 
 
 # ---------------------------------------------------------------- purchase_uncertain
@@ -299,8 +308,10 @@ def _uncertain_errors():
     return [
         ToolUnavailable("net/http: TLS handshake timeout"),
         ToolUnavailable("dial tcp: i/o timeout"),
+        ToolUnavailable("failed to purchase item: request failed: unexpected EOF"),
         ToolUnavailable("context deadline exceeded"),
         timeout,
+        ToolUnavailable("failed to purchase app"),
         ToolUnavailable("ipatool purchase failed"),  # no answer at all: unknown
     ]
 
@@ -312,7 +323,7 @@ def test_network_or_timeout_on_purchase_is_journaled_as_uncertain(tmp_path: Path
     journal = tmp_path / "j.jsonl"
     tools = Tools(error=error)
     with pytest.raises(type(error)):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     [entry] = _entries(journal)
     assert entry["status"] == "purchase_uncertain"
     assert entry["track_id"] == STORE and entry["app_id"] == STORE
@@ -329,7 +340,6 @@ def test_network_or_timeout_on_purchase_is_journaled_as_uncertain(tmp_path: Path
         "failed to purchase item with param 'GAME': item is temporarily unavailable",
         "ipatool is not authenticated",
         "keychain passphrase is required",
-        "failed to purchase app",
         "app not found",
     ],
 )
@@ -337,7 +347,7 @@ def test_explicit_refusal_on_purchase_is_not_journaled(tmp_path: Path, message: 
     journal = tmp_path / "j.jsonl"
     tools = Tools(error=ToolUnavailable(message))
     with pytest.raises(ToolUnavailable):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert not journal.exists()
 
 
@@ -349,7 +359,7 @@ def test_uncertain_lines_count_toward_the_daily_limit(tmp_path: Path) -> None:
         handle.write(json.dumps({"time": now, "track_id": "3", "status": "purchase_uncertain"}) + "\n")
     tools = Tools()
     with pytest.raises(LicenseDenied, match="5/5"):
-        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)
     assert tools.purchases == []
 
 
@@ -383,6 +393,9 @@ def _real_tools(stdout: str, stderr: str, returncode: int = 1):
         def account_country(self) -> str:
             return "us"
 
+        def ipatool_auth_info(self):
+            return {"email": "buyer@example.invalid", "countryCode": "us"}
+
         def license_preflight(self):
             return None  # a patched build
 
@@ -409,8 +422,8 @@ def test_apple_2040_refusal_exact_output_is_refused_and_not_journaled(tmp_path: 
     tools, runner, patches = _real_tools(stdout, stderr)
     with patches[0], patches[1]:
         with pytest.raises(ToolUnavailable) as caught:
-            run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
-    assert [call[-3:] for call in runner.calls] == [("purchase", "--app-id", STORE)]
+            run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
+    assert [call[-2:] for call in runner.calls if "purchase" in call] == [("--app-id", STORE)]
     assert not journal.exists(), "Apple's explicit refusal must not be journaled"
     from apprestore_core.license_gate import purchase_outcome
 
@@ -460,8 +473,8 @@ def test_account_not_in_this_store_exact_output_is_refused_and_not_journaled(tmp
     tools, runner, patches = _real_tools(stdout, stderr)
     with patches[0], patches[1]:
         with pytest.raises(ToolUnavailable) as caught:
-            run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
-    assert [call[-3:] for call in runner.calls] == [("purchase", "--app-id", STORE)]
+            run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
+    assert [call[-2:] for call in runner.calls if "purchase" in call] == [("--app-id", STORE)]
     assert not journal.exists(), "Apple's explicit refusal must not be journaled"
     from apprestore_core.license_gate import purchase_outcome
     from apprestore_gui.errors import STORE_MISMATCH_TEXT, explain_user_error
@@ -498,6 +511,8 @@ def test_account_not_in_this_store_is_refused_case_insensitive(message: str) -> 
         "failed to purchase item: failed to send http request: dial tcp: i/o timeout",
         "failed to purchase item: net/http: TLS handshake timeout",
         "something nobody has seen before",
+        "download failed for app ID 111205901",
+        "download failed for app ID 111961001",
         "listening on port 2040",  # a bare number alone is not Apple's answer
     ],
 )
@@ -530,8 +545,8 @@ def test_store_mismatch_is_refused_and_not_journaled(tmp_path: Path, stdout, std
     tools, runner, patches = _real_tools(stdout, stderr)
     with patches[0], patches[1]:
         with pytest.raises(ToolUnavailable) as caught:
-            run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
-    assert [call[-3:] for call in runner.calls] == [("purchase", "--app-id", STORE)]
+            run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(0), journal=journal)  # type: ignore[arg-type]
+    assert [call[-2:] for call in runner.calls if "purchase" in call] == [("--app-id", STORE)]
     assert not journal.exists(), "-128 is a refusal: no journal line"
     from apprestore_core.license_gate import is_store_mismatch, purchase_outcome
 
@@ -561,7 +576,12 @@ def test_store_mismatch_detection(message: str, expected: bool) -> None:
 
 
 def test_gui_text_for_store_mismatch_is_recognised_again() -> None:
-    from apprestore_core.license_gate import STORE_MISMATCH_TEXT, is_limit_refusal, is_store_mismatch, refusal_text
+    from apprestore_core.license_gate import (
+        STORE_MISMATCH_TEXT,
+        is_limit_refusal,
+        is_store_mismatch,
+        refusal_text,
+    )
     from apprestore_core.license_journal import Verdict
     from apprestore_gui.errors import explain_user_error
 
@@ -622,7 +642,11 @@ def test_cli_other_errors_unchanged() -> None:
 
 @pytest.mark.parametrize("country", ["us", ""])
 def test_unpatched_ipatool_refused_before_lock_purchase_and_journal(tmp_path: Path, country) -> None:
-    from apprestore_core.license_gate import NEEDS_PATCHED_IPATOOL_TEXT, is_needs_patched, run_with_free_license
+    from apprestore_core.license_gate import (
+        NEEDS_PATCHED_IPATOOL_TEXT,
+        is_needs_patched,
+        run_with_free_license,
+    )
     from apprestore_core.license_guard import read_counts
 
     journal = tmp_path / "j.jsonl"
@@ -641,10 +665,10 @@ def test_unpatched_ipatool_refused_before_lock_purchase_and_journal(tmp_path: Pa
             calls.append("purchase")
 
     def attempt():
-        raise RuntimeError("license is required")
+        raise DownloadLicenseMissing("license is required")
 
     with pytest.raises(LicenseDenied) as caught:
-        run_with_free_license("389801252", attempt, tools=Tools(), journal=journal,
+        run_with_free_license("389801252", attempt, tools=Tools(), acquire=True, journal=journal,
                               lookup=lambda *a: {"price": 0, "bundleId": "b", "country": "us"})
     assert is_needs_patched(str(caught.value))
     assert "purchase" not in calls and "preflight" in calls
@@ -684,3 +708,103 @@ def test_tools_preflight_is_makss_client(monkeypatch, tmp_path: Path) -> None:
     t = AppRestoreTools()
     assert t.license_preflight()  # no binary: not allowed
     assert t.ipatool_capabilities() is None
+
+
+@pytest.mark.parametrize("message", [
+    "store=110961001 without --purchase: unexpected EOF",
+    "store=555205911 without --purchase: unexpected EOF",
+    "received error: 2059",
+    f"store={STORE} without --purchase: request failed: unexpected EOF",
+    f"store={STORE} without --purchase: app not found; bundle=com.a without --purchase: license is required",
+    "store=111 without --purchase: license is required",
+])
+def test_only_primary_missing_license_signal_allows_acquisition(message):
+    from apprestore_core.error_signal import is_license_missing
+
+    assert not is_license_missing(message, store_id=STORE)
+
+
+def test_default_opt_out_and_untyped_errors_cannot_trigger_license(tmp_path):
+    from apprestore_core.service import AppRestoreError
+
+    tools = Tools()
+    with pytest.raises(DownloadLicenseMissing):
+        run_with_free_license(STORE, Download(tools), tools=tools, lookup=Lookup(), journal=tmp_path / "j")
+
+    def install_error():
+        raise AppRestoreError(MISSING)
+
+    with pytest.raises(AppRestoreError):
+        run_with_free_license(STORE, install_error, tools=tools, acquire=True, lookup=Lookup(), journal=tmp_path / "j")
+    assert tools.purchases == []
+
+
+@pytest.mark.parametrize("changed", [
+    {"email": "different@example.invalid"}, {"countryCode": "ru"},
+    {"storeFront": "143469-1,32"}, {"email": ""},
+])
+def test_session_must_still_match_at_purchase(tmp_path, changed):
+    tools = Tools()
+    profile = tools.ipatool_auth_info()
+    snapshots = iter((profile, {**profile, **changed}))
+    tools.ipatool_auth_info = lambda: next(snapshots)
+    journal = tmp_path / "licenses"
+    with pytest.raises(LicenseDenied):
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(), journal=journal)
+    assert tools.purchases == [] and read_counts(journal) == (0, 0)
+
+
+@pytest.mark.parametrize("changed", [
+    {"bundleId": "com.different.app"}, {"bundleId": ""}, {"bundleId": 123}, {"storeId": "3333"},
+    {"country": "ru"}, {"country": ""},
+])
+def test_offer_must_match_selection_and_current_storefront(tmp_path, changed):
+    tools = Tools()
+
+    def lookup(sid, countries):
+        return {**Lookup()(sid, countries), **changed}
+
+    with pytest.raises(LicenseDenied):
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=lookup,
+                              expected_bundle_id="com.example.free", journal=tmp_path / "j")
+    assert tools.purchases == []
+
+
+def test_expected_account_overrides_current_session(tmp_path):
+    tools = Tools()
+    with pytest.raises(LicenseDenied):
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(),
+                              expected_account="different@example.invalid", journal=tmp_path / "j")
+    assert tools.purchases == []
+
+
+def test_already_owned_retries_download_without_charging_slot(tmp_path):
+    class AlreadyOwned(Tools):
+        def purchase_license(self, store_id, *, grant):
+            return {**super().purchase_license(store_id, grant=grant), "alreadyOwned": True}
+
+    tools = AlreadyOwned()
+    download = Download(tools)
+    journal = tmp_path / "j"
+    assert run_with_free_license(
+        STORE, download, tools=tools, acquire=True, lookup=Lookup(), journal=journal,
+    ) == "installed"
+    assert tools.purchases == [STORE] and download.calls == 2 and read_counts(journal) == (0, 0)
+
+
+def test_changed_country_since_ui_confirmation_blocks_purchase(tmp_path):
+    tools = Tools(country="ru")
+    with pytest.raises(LicenseDenied):
+        run_with_free_license(STORE, Download(tools), tools=tools, acquire=True, lookup=Lookup(),
+                              expected_country="us", journal=tmp_path / "j")
+    assert tools.purchases == []
+
+
+@pytest.mark.parametrize("sid", ["111205901", "111961001"])
+def test_numbers_in_store_id_are_not_license_signals(sid):
+    from apprestore_core.error_signal import is_license_missing
+
+    label = f"store={sid} without --purchase: "
+    assert not is_license_missing(label + "unexpected EOF", store_id=sid)
+    assert not is_license_missing(label + "app not found", store_id=sid)
+    assert is_license_missing(label + "license is required", store_id=sid)

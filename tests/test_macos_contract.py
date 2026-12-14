@@ -18,11 +18,7 @@ LAUNCHER = ROOT / "apprestore.sh"
 BOOTSTRAP_TEMPLATE = ROOT / "scripts" / "install.sh.in"
 README = ROOT / "README.md"
 
-PRIMARY_COMMAND = (
-    'curl -fsSL '
-    'https://github.com/J3ckJ/AppRestore/releases/latest/download/install.sh '
-    '| /bin/bash && export PATH="$HOME/.local/bin:$PATH"'
-)
+
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
 TEST_PYTHON_FUNCTION = """install_pinned_python() {
   local destination="$1"
@@ -224,15 +220,13 @@ def _run_payload(environment: dict[str, str]) -> subprocess.CompletedProcess[str
     )
 
 
-def test_documented_macos_contract_is_two_commands() -> None:
+def test_documented_macos_contract_verifies_before_running() -> None:
     readme = README.read_text(encoding="utf-8")
-    assert PRIMARY_COMMAND in readme
-    assert "el-system-tools.j3ckj.chatgpt.site/install/apprestore.ps1" not in readme
-    assert re.search(
-        re.escape(PRIMARY_COMMAND) + r"\napprestore(?:\n|$)",
-        readme,
-    )
-
+    assert "shasum -a 256 install.sh" in readme
+    assert "gh attestation verify install.sh --repo J3ckJ/AppRestore" in readme
+    assert "install.sh | /bin/bash" not in readme
+    assert "install.ps1 | iex" not in readme
+    assert readme.index("gh attestation verify install.sh") < readme.index("/bin/bash install.sh")
 
 def test_launcher_clears_only_an_interactive_terminal_without_exec() -> None:
     launcher = LAUNCHER.read_text(encoding="utf-8")
@@ -275,8 +269,8 @@ def test_payload_installer_is_user_space_and_transactional() -> None:
     assert 'installed_version="$("$COMMAND_PATH" --version)"' in installer
     assert '[[ "$installed_version" == "$APPRESTORE_VERSION" ]]' in installer
     assert 'IPATOOL_VERSION="2.8.1"' in installer
-    assert "3506c9b524f4263f12cdbebfd0565239" in installer
-    assert "cdfb5ee00fe26928783df2fcfc1480b6" in installer
+    assert "@@SHA256-macos-amd64@@" in installer
+    assert "@@SHA256-macos-arm64@@" in installer
     assert "--require-hashes" in installer
     assert "--only-binary=:all:" in installer
     assert 'requirements/runtime.lock"' in installer
@@ -316,9 +310,9 @@ def test_python_support_contract_rejects_314_and_newer(script: Path) -> None:
         timeout=10,
         check=False,
     )
-    expected = 0 if (3, 10) <= sys.version_info[:2] < (3, 14) else 1
+    expected = 0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1
     assert result.returncode == expected
-    assert "Python 3.10+" not in contents
+    assert "Python 3.11+" not in contents
 
 
 def test_bootstrap_pins_archive_and_rejects_unsafe_zip_shapes() -> None:
@@ -333,7 +327,7 @@ def test_bootstrap_pins_archive_and_rejects_unsafe_zip_shapes() -> None:
     assert "APPRESTORE_BOOTSTRAP_ARCHIVE_SHA" not in bootstrap
     assert "installer_count" in bootstrap
     assert "duplicate target" in bootstrap
-    assert "max_entry_bytes=8388608" in bootstrap
+    assert "max_entry_bytes=16777216" in bootstrap
     assert "total_bytes=67108864" in bootstrap
     assert "symbolic links запрещены" in bootstrap
     assert "path traversal" in bootstrap

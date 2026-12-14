@@ -111,3 +111,15 @@ def test_history_says_when_the_account_has_none() -> None:
     view = history_view([], signed_in=True)
     assert view["empty"].startswith("В этом Apple ID")
     assert view["title"] == "Восстановить из истории"
+
+
+def test_failed_history_is_not_an_empty_account() -> None:
+    view = history_view([], signed_in=True, failed=True)
+    assert view["empty"] == "" and "не удалось" in view["lead"]
+    assert view["emptyLink"] == "Повторить"
+
+
+def test_store_id_requires_an_apple_link_or_an_entire_id() -> None:
+    assert not parse_store_id("https://example.org/ru/app/id492224193")
+    assert not parse_store_id("текст id492224193")
+    assert not parse_store_id("https://example.org/apps.apple.com/ru/app/id492224193")

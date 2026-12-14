@@ -3,14 +3,14 @@
 #
 # The published ipatool archives were built before patches 0001-0003, so a
 # checkout run from source needs a local build. This script:
-#   1. finds Go 1.26.5 (on PATH or in build/ipatool-bootstrap/), or downloads
-#      the official go1.26.5 archive from go.dev into build/ipatool-bootstrap/
+#   1. finds Go 1.26.12 (on PATH or in build/ipatool-bootstrap/), or downloads
+#      the official go1.26.12 archive from go.dev into build/ipatool-bootstrap/
 #      and checks its SHA-256 against the values pinned below (from
 #      https://go.dev/dl/?mode=json&include=all). The system Go is never touched.
-#   2. runs packaging/build-ipatool.sh (pinned upstream v2.8.1 3e84853, patches 0001-0008
+#   2. runs packaging/build-ipatool.sh (pinned upstream v2.8.1 3e84853, patches 0001-0009 and 0015
 #      checked by SHA-256 and applied with git apply, marker check, archive);
 #   3. installs the binary as bin/ipatool (resolve_tool() looks there first),
-#      prints its SHA-256 and confirms the markers of patches 0001-0008.
+#      prints its SHA-256 and confirms the markers of patches 0001-0009 and 0015.
 #
 # Idempotent: a second run with the same inputs keeps the existing binary.
 # Go module/build caches live in build/ipatool-bootstrap/ (git-ignored).
@@ -22,14 +22,14 @@
 # Tested: linux-amd64. macOS branch: untested (no Mac available), same steps.
 set -euo pipefail
 
-GO_VERSION="go1.26.5"
-# Official go.dev SHA-256 of the go1.26.5 archives.
+GO_VERSION="go1.26.12"
+# Official go.dev SHA-256 of the go1.26.12 archives.
 go_sha256() {
   case "$1" in
-    darwin-arm64) echo "efb87ff28af9a188d0536ef5d42e63dd52ba8263cd7344a993cc48dd11dedb6a" ;;
-    darwin-amd64) echo "6231d8d3b8f5552ec6cbf6d685bdd5482e1e703214b120e89b3bf0d7bf1ef725" ;;
-    linux-amd64)  echo "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053" ;;
-    linux-arm64)  echo "fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49" ;;
+    darwin-arm64) echo "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d" ;;
+    darwin-amd64) echo "2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6" ;;
+    linux-amd64)  echo "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f" ;;
+    linux-arm64)  echo "f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428" ;;
     *) return 1 ;;
   esac
 }
@@ -46,6 +46,7 @@ patch_markers=(
   "0006:invalid Apple product redirect"
   "0007:purchase response unconfirmed"
   "0008:update_unpinned"
+  "0009:2.8.1-apprestore.2"
 )
 
 force=0
@@ -78,7 +79,7 @@ os="$(uname -s)"; arch="$(uname -m)"
 case "$os" in
   Darwin) go_os="darwin"; asset_os="macos" ;;
   Linux)  go_os="linux";  asset_os="linux" ;;
-  *) die "unsupported OS $os (on Windows use packaging/bootstrap-ipatool.ps1)" ;;
+  *) die "unsupported OS $os (on Windows use Git Bash and packaging/build-ipatool.sh windows-amd64)" ;;
 esac
 case "$arch" in
   arm64|aarch64) go_arch="arm64" ;;
@@ -89,7 +90,7 @@ go_dist="$go_os-$go_arch"
 [[ -n "$asset" ]] || asset="$asset_os-$go_arch"
 case "$asset" in
   macos-arm64|macos-amd64|linux-amd64) ;;
-  *) die "asset $asset is not supported here (build-ipatool.sh: macos-arm64, macos-amd64, linux-amd64; windows: use the .ps1)" ;;
+  *) die "asset $asset is not supported here (build-ipatool.sh: macos-arm64, macos-amd64, linux-amd64; for Windows see BUILD-ipatool.md)" ;;
 esac
 suffix=""
 
@@ -106,7 +107,7 @@ fi
 state="$root/build/ipatool-bootstrap"
 mkdir -p "$state"
 
-# --- Go 1.26.5 -------------------------------------------------------------
+# --- Go 1.26.12 -------------------------------------------------------------
 go_version_of() { GOTOOLCHAIN=local "$1" env GOVERSION 2>/dev/null || true; }
 
 go_bin=""
@@ -183,13 +184,7 @@ else
   mv -f "$target.tmp" "$target"
   rm -rf "$ex"
   # ipatool is MIT licensed; keep its license next to the binary (like fetch_ipatool.py).
-  commit="$(sed -n 's/^commit="\([0-9a-f]\{40\}\)"$/\1/p' "$build_script")"
-  if [[ -n "$commit" ]]; then
-    curl -fsSL --proto '=https' --retry 3 -o "$target_dir/ipatool-LICENSE.txt.tmp" \
-      "https://raw.githubusercontent.com/majd/ipatool/$commit/LICENSE" \
-      && mv -f "$target_dir/ipatool-LICENSE.txt.tmp" "$target_dir/ipatool-LICENSE.txt" \
-      || { rm -f "$target_dir/ipatool-LICENSE.txt.tmp"; echo "warning: could not fetch ipatool LICENSE" >&2; }
-  fi
+  cp "$root/packaging/ipatool-LICENSE.txt" "$target_dir/ipatool-LICENSE.txt"
   printf '%s\n%s\n' "$inputs" "$(sha256_of "$target")" > "$stamp"
 fi
 
@@ -200,7 +195,7 @@ for entry in "${patch_markers[@]}"; do
   echo "marker $label: OK ($marker)"
 done
 if [[ "$asset" == "$asset_os-$go_arch" ]]; then
-  "$target" --version 2>&1 | grep -q '2.8.1' || die "bin/ipatool --version does not report 2.8.1"
+  "$target" --version 2>&1 | grep -Fxq 'ipatool version 2.8.1-apprestore.2' || die "Unexpected ipatool version"
   "$target" --help 2>&1 | grep -q -- '--keychain-passphrase-stdin' || die "bin/ipatool --help lacks --keychain-passphrase-stdin"
   echo "ipatool --version: $("$target" --version 2>&1)"
 fi

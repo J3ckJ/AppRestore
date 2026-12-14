@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import re
 import threading
@@ -14,11 +15,32 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Property, QByteArray, QObject, QSize, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
+from apprestore_core import __version__, public_http
+from PySide6.QtCore import Property, QByteArray, QBuffer, QIODevice, QObject, QUrl, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPixmap
 
-USER_AGENT = "AppRestoreGUI/0.3 (+https://github.com/J3ckJ/AppRestore)"
+USER_AGENT = f"AppRestoreGUI/{__version__} (+https://github.com/J3ckJ/AppRestore)"
 LOOKUP = "https://itunes.apple.com/lookup"
+
+
+def _valid_image(data: bytes) -> bool:
+    # Inspect the header before allowing Qt to allocate the decoded image.
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+        return False
+    reader = QImageReader(buffer)
+    size = reader.size()
+    return (bytes(reader.format()).lower() in (b"png", b"jpeg", b"webp")
+            and 0 < size.width() <= 2048 and 0 < size.height() <= 2048)
+
+
+def _cached_image(path: Path) -> bool:
+    try:
+        return (not path.is_symlink() and path.is_file() and 64 < path.stat().st_size <= 4 * 1024 * 1024
+                and _valid_image(path.read_bytes()))
+    except OSError:
+        return False
 
 
 def default_cache_dir() -> Path:
@@ -40,7 +62,7 @@ class ArtworkCache:
     def __init__(self, cache_dir: Path | None = None, timeout: float = 12.0) -> None:
         self.cache_dir = cache_dir or default_cache_dir()
         self.timeout = timeout
-        self._meta_path = self.cache_dir / "index.json"
+        self._meta_path = self.cache_dir / "index-v2.json"
         self._index: dict[str, Any] = {}
         self._metadata_lock = threading.RLock()
         if self._meta_path.is_file():
@@ -72,8 +94,27 @@ class ArtworkCache:
 
     def _http_get(self, url: str) -> bytes:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return resp.read()
+        catalog = url.startswith(LOOKUP + "?")
+        hosts = (public_http.ITUNES,) if catalog else (".mzstatic.com",)
+        if url.startswith("https://t0.gstatic.com/") and os.environ.get("APPRESTORE_EXTERNAL_ICONS") == "1":
+            hosts = ("t0.gstatic.com",)
+        with public_http.open_public(req, timeout=self.timeout, hosts=hosts) as resp:
+            data = public_http.read_limited(resp, 4 * 1024 * 1024)
+        if not catalog and not _valid_image(data):
+            raise ValueError("invalid artwork")
+        return data
+
+    def _fresh(self, key: str) -> bool:
+        entry = self._index.get(key)
+        if not isinstance(entry, dict) or "artwork" not in entry:
+            return False
+        stamp = self._index.get("timestamp:" + key)
+        ttl = 86400 if entry["artwork"] else 1800
+        return isinstance(stamp, (int, float)) and 0 <= time.time() - stamp < ttl
+
+    def _record(self, key: str, entry: dict) -> None:
+        self._index[key] = entry
+        self._index["timestamp:" + key] = time.time()
 
     def lookup(
         self,
@@ -101,19 +142,28 @@ class ArtworkCache:
         cached = self._index.get(key)
         # A stored miss ({"artwork": None}) is an answer too. Re-fetching it
         # made every delisted icon wait on two iTunes lookups.
-        if isinstance(cached, dict) and "artwork" in cached:
+        if self._fresh(key):
             return cached
         try:
             raw = self._http_get(f"{LOOKUP}?{urllib.parse.urlencode(params)}")
-            payload = json.loads(raw.decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            payload = public_http.parse_json(raw)
+            public_http.result_rows(payload)
+        except (ValueError, OSError):
             return cached if isinstance(cached, dict) else None
-        results = payload.get("results") or []
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            return None
+        results = payload["results"]
         if not results:
-            self._index[key] = {"artwork": None}
+            self._record(key, {"artwork": None})
             self._save_index()
             return self._index[key]
+        if len(results) != 1 or not isinstance(results[0], dict):
+            return None
         item = results[0]
+        if store_id and str(item.get("trackId")) != str(store_id):
+            return None
+        if bundle_id and str(item.get("bundleId")).casefold() != bundle_id.casefold():
+            return None
         info = {
             "artwork": item.get("artworkUrl512")
             or item.get("artworkUrl100")
@@ -122,7 +172,7 @@ class ArtworkCache:
             "bundleId": item.get("bundleId"),
             "trackId": str(item.get("trackId") or "") or None,
         }
-        self._index[key] = info
+        self._record(key, info)
         self._save_index()
         return info
 
@@ -149,10 +199,7 @@ class ArtworkCache:
         for country in ("ru", "us"):
             missing = [
                 sid for sid in ids
-                if not (
-                    isinstance(self._index.get(f"id:{sid}:{country}"), dict)
-                    and "artwork" in self._index[f"id:{sid}:{country}"]
-                )
+                if not self._fresh(f"id:{sid}:{country}")
             ]
             for start in range(0, len(missing), 40):
                 self._prime_chunk(missing[start:start + 40], country)
@@ -161,45 +208,55 @@ class ArtworkCache:
         params = urllib.parse.urlencode({"id": ",".join(ids), "country": country})
         try:
             raw = self._http_get(f"{LOOKUP}?{params}")
-            payload = json.loads(raw.decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            payload = public_http.parse_json(raw)
+            public_http.result_rows(payload)
+        except (ValueError, OSError):
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            return
+        received = [str(item.get("trackId") or "") for item in payload["results"]]
+        if len(set(received)) != len(received) or any(i not in ids for i in received):
             return
         found: set[str] = set()
-        for item in payload.get("results") or []:
+        for item in payload["results"]:
             if not isinstance(item, dict):
                 continue
             track = str(item.get("trackId") or "")
             if track not in ids:
                 continue
             found.add(track)
-            self._index[f"id:{track}:{country}"] = {
+            self._record(f"id:{track}:{country}", {
                 "artwork": item.get("artworkUrl512")
                 or item.get("artworkUrl100")
                 or item.get("artworkUrl60"),
                 "name": item.get("trackName") or item.get("trackCensoredName"),
                 "bundleId": item.get("bundleId"),
                 "trackId": track or None,
-            }
+            })
         for sid in ids:
             if sid not in found:
-                self._index[f"id:{sid}:{country}"] = {"artwork": None}
+                self._record(f"id:{sid}:{country}", {"artwork": None})
         self._save_index()
 
     def local_path_for(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-        leaf = _safe_key(url.split("/")[-1].split("?")[0]) or "icon"
+        leaf = _safe_key(url.split("/")[-1].split("?")[0])[:90] or "icon"
         if not leaf.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
             leaf += ".jpg"
         return self.cache_dir / f"{digest}-{leaf}"
 
     def fetch_file(self, url: str) -> Path | None:
+        try:
+            public_http.checked_host(url, (".mzstatic.com",))
+        except ValueError:
+            return None
         path = self.local_path_for(url)
-        if path.is_file() and path.stat().st_size > 64:
+        if _cached_image(path):
             return path
         try:
             data = self._http_get(url)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return path if path.is_file() else None
+        except (ValueError, OSError):
+            return None
         try:
             self._write_cache(path, data)
         except OSError:
@@ -244,7 +301,7 @@ class ArtworkCache:
         artwork = info.get("artwork") if info else None
         if isinstance(artwork, str) and artwork:
             path = self.local_path_for(artwork)
-            if path.is_file() and path.stat().st_size > 64:
+            if _cached_image(path):
                 image = QImage(str(path))
                 if not image.isNull():
                     return _rounded_pixmap(image, size)
@@ -270,11 +327,13 @@ class ArtworkCache:
         return None
 
     def _favicon_file(self, domain: str) -> Path | None:
+        if os.environ.get("APPRESTORE_EXTERNAL_ICONS") != "1":
+            return None
         domain = domain.strip().lower()
         if not domain or "/" in domain or " " in domain:
             return None
         dest = self.cache_dir / f"site-{_safe_key(domain)}.img"
-        if dest.is_file() and dest.stat().st_size > 64:
+        if _cached_image(dest):
             cached = QImage(str(dest))
             if not cached.isNull() and min(cached.width(), cached.height()) >= 96:
                 return dest
@@ -285,7 +344,7 @@ class ArtworkCache:
         )
         try:
             data = self._http_get(url)
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (ValueError, OSError):
             return None
         image = QImage()
         if not image.loadFromData(QByteArray(data)):
@@ -293,7 +352,7 @@ class ArtworkCache:
         if min(image.width(), image.height()) < 96:
             return None
         try:
-            dest.write_bytes(data)
+            self._write_cache(dest, data)
         except OSError:
             return None
         return dest
@@ -319,7 +378,7 @@ class ArtworkCache:
         artwork = info.get("artwork") if info else None
         if isinstance(artwork, str) and artwork:
             source = self.fetch_file(artwork)
-        if source is None and icon_url.startswith(("https://", "http://")):
+        if source is None and icon_url.startswith("https://"):
             source = self.fetch_file(icon_url)
         if source is None and site:
             source = self._favicon_file(site)
@@ -327,7 +386,7 @@ class ArtworkCache:
             return None
         digest = hashlib.sha256(f"v3|{source}|{size}".encode("utf-8")).hexdigest()[:16]
         dest = self.cache_dir / f"round-{digest}.png"
-        if dest.is_file() and dest.stat().st_size > 64:
+        if _cached_image(dest):
             return dest
         image = QImage(str(source))
         if image.isNull():

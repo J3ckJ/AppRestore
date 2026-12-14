@@ -34,7 +34,7 @@
         # вызвать реальный `ipatool purchase`. Вернуть:
         #   "acquired"           — purchase прошёл, лицензия добавлена;
         #   "purchase_uncertain" — упал по сети/таймауту, неясно (считаем в лимит);
-        #   False/"failed"       — Apple отказала, лицензии нет (в журнал НЕ пишем).
+        #   False/"refused"/"failed"       — Apple отказала, лицензии нет (в журнал НЕ пишем).
         ...
 
     res = acquire_and_record(track_id, price, purchase=do_purchase,
@@ -67,51 +67,25 @@ bench на одном журнале не превысят лимит.
 В лимит идёт только ПОСЛЕДНИЙ статус цепочки amends (и только из ACQUIRED_STATUSES);
 voids исходной гасит всю цепочку. Подробно — комментарий у VOID_STATUS.
 
-LEGAL.md §1.14 — удалённое приложение с НЕИЗВЕСТНОЙ ценой (узкое исключение):
-
-    session = RegionAttemptSession()          # одна на сессию Apple ID; новая после «Выйти»
-    res = acquire_and_record(track_id, None,  # price=None: ни один lookup цену не дал
-                             region_unavailable=True,   # ТОЛЬКО если region_probe дал
-                                                        # DELISTED / NOT_IN_REGION
-                             region_session=session,
-                             purchase=do_purchase,      # патченый ipatool, price=0 фикс.
-                             preflight=client.license_preflight, ...)
-
-  * Исключение срабатывает только при price is None И region_unavailable is True
-    (строго bool True). Без флага неизвестная цена — отказ, как раньше.
-  * Если ЛЮБОЙ lookup (витрина аккаунта или эталонная) показал цену > 0 — передайте
-    эту цену: гард откажет как «платное» и с флагом тоже.
-  * Цена в запросе — фиксированный 0 у ipatool; гард цену не подставляет, в журнал
-    пишет ``price: null`` и ``price_source: "apple_fixed_0"``.
-  * Согласие/шлюз (preflight) и лимиты 5/сутки, 15/всего — до попытки, как обычно.
-  * preflight на этом пути ОБЯЗАТЕЛЕН (§1.14 п.3): без него отказ
-    code=REGION_PREFLIGHT_REQUIRED до журнала и purchase(). На обычном пути
-    preflight=None по-прежнему допустим.
-  * Цена для гарда — МАКСИМУМ всех известных цен: витрина аккаунта + все эталонные
-    витрины region_probe (RegionStatus.known_price). Любая известная цена > 0 —
-    отказ «платное»; price=None только если цена неизвестна нигде.
-  * Исход purchase() на этом пути:
-      "acquired"/True              -> запись "acquired" (+ price_source), считается;
-      "refused"/"failed"/False     -> явный отказ Apple (FailureType): НЕ пишем, НЕ
-                                      считаем, повтор в этой сессии запрещён;
-      всё остальное (None, "purchase_uncertain", неизвестная строка, исключение)
-                                   -> "purchase_uncertain" (+ price_source), считается.
-  * Одна попытка на track_id за сессию: RegionAttemptSession (только в памяти,
-    в журнал не пишется). Повтор -> allowed=False, code=REGION_ALREADY_ATTEMPTED.
+Для приложений с неизвестной ценой новые лицензии не запрашиваются.
+До обращения к Apple на диск сохраняется намерение. После перебоя питания
+незавершённое намерение учитывается один раз как purchase_uncertain.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import json
 import math
 import os
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 try:  # POSIX (Linux, macOS)
     import fcntl
@@ -137,18 +111,11 @@ DEFAULT_DAILY_LIMIT = 5
 #: запретил покупку: purchase не вызывался, журнал не открывался.
 PREFLIGHT_BLOCKED = "preflight_blocked"
 DEFAULT_TOTAL_LIMIT = 15
-#: LEGAL.md §1.14: price_source записи, взятой при неизвестной цене удалённого
-#: приложения: ipatool шлёт фиксированный price=0, авторитет цены — сервер Apple.
+# Legacy names stay importable. Current acquisitions always require a verified price.
 PRICE_SOURCE_APPLE_FIXED_0 = "apple_fixed_0"
-#: AcquireResult.code: Apple явно отказала на пути §1.14 (запись не делается).
 APPLE_REFUSED = "apple_refused"
-#: AcquireResult/Verdict.code: для этого track_id попытка §1.14 в этой сессии уже была.
 REGION_ALREADY_ATTEMPTED = "region_already_attempted"
-#: AcquireResult.code: acquire_and_record(region_unavailable=True) без region_session.
 REGION_SESSION_REQUIRED = "region_session_required"
-#: AcquireResult.code: путь §1.14 (region_unavailable=True, price=None) без preflight.
-#: LEGAL.md §1.14 п.3: попытка только через патченый ipatool после preflight
-#: (фиксированный price=0) — без preflight отказ до журнала и purchase().
 REGION_PREFLIGHT_REQUIRED = "region_preflight_required"
 JOURNAL_ENV = "APPRESTORE_LICENSE_JOURNAL"
 # next_daily_slot(): «слот не освободится сам» (окно держат записи без даты).
@@ -207,10 +174,8 @@ def _resolve(journal_path: Path | str | None) -> Path:
 def journal_lock(journal_path: Path | str | None = None) -> Iterator[None]:
     """Эксклюзивная межпроцессная блокировка журнала через `<journal>.lock`.
 
-    Блокируем отдельный lock-файл рядом, а не сам журнал, чтобы запись/ротация
-    журнала не конфликтовали с дескриптором блокировки. На POSIX — fcntl.flock,
-    на Windows — msvcrt.locking. Без обеих (экзотическая платформа) деградируем
-    до отсутствия межпроцессной блокировки, но код продолжает работать.
+    Для отдельного файла блокировки используются flock или msvcrt.locking.
+    На неподдерживаемой платформе операции с журналом запрещены.
 
     НЕ переиспользуйте вложенно в одном потоке: это один и тот же файловый замок,
     повторный захват заблокируется. Публичные функции устроены так, что не
@@ -218,12 +183,13 @@ def journal_lock(journal_path: Path | str | None = None) -> Iterator[None]:
     """
 
     path = _resolve(journal_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     handle = open(lock_path, "a+")  # noqa: SIM115 - закрываем в finally
     try:
         _lock(handle)
         try:
+            _recover_pending(path)
             yield
         finally:
             _unlock(handle)
@@ -236,12 +202,19 @@ def _lock(handle) -> None:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     elif msvcrt is not None:  # pragma: no cover - Windows
         handle.seek(0)
+        deadline = time.monotonic() + 120.0
         while True:
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 return
-            except OSError:
-                time.sleep(0.1)  # LK_LOCK сам ретраит ~10с, затем пробуем снова
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Журнал лицензий занят другой операцией.") from exc
+                time.sleep(0.1)
+    else:
+        raise OSError("Межпроцессная блокировка недоступна.")
 
 
 def _unlock(handle) -> None:
@@ -263,7 +236,7 @@ class Verdict:
     used_total: int
     #: REGION_ALREADY_ATTEMPTED и т.п.; None для обычных отказов/успеха.
     code: str | None = None
-    #: True, если разрешение дано по исключению §1.14 (цена неизвестна + флаг).
+    #: Старое поле для совместимости. Неизвестная цена всегда блокирует запрос.
     region_exception: bool = False
 
     def __bool__(self) -> bool:
@@ -271,13 +244,7 @@ class Verdict:
 
 
 class RegionAttemptSession:
-    """Учёт «одна попытка §1.14 на приложение за сессию» (только в памяти).
-
-    GUI создаёт ОДИН объект на сессию Apple ID и пересоздаёт (или зовёт reset())
-    при «Выйти»/смене аккаунта. В журнал ничего не пишется: это состояние
-    сессии, а не лицензии. Попытка отмечается непосредственно перед вызовом
-    purchase() — при любом исходе (взяли, отказ, неясно, исключение).
-    """
+    """Совместимость со старыми клиентами. Допуск к покупке не меняет."""
 
     def __init__(self) -> None:
         self._attempted: set[str] = set()
@@ -322,21 +289,71 @@ def _now_utc() -> dt.datetime:
 # ------------------------------------------------------------- чтение/подсчёт (без блокировки)
 
 
-def _read_entries_unlocked(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+def _read_entries_unlocked(path: Path, *, strict: bool = False) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
     entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
+    damaged = "Журнал лицензий повреждён. Восстановите его перед получением новых лицензий."
+    if strict and text and not text.endswith("\n"):
+        raise OSError(damaged)
+    for line in text.splitlines():
+        if not line.strip():
             continue
         try:
             item = json.loads(line)
         except json.JSONDecodeError:
-            continue
+            item = None
         if isinstance(item, dict):
+            if strict:
+                status = item.get("status", "acquired")
+                if not isinstance(status, str) or status not in ACQUIRED_STATUSES | {"refused", "failed", VOID_STATUS}:
+                    raise OSError(damaged)
+                if not _is_link(item) and "track_id" not in item and "app_id" not in item:
+                    raise OSError(damaged)
             entries.append(item)
+        elif strict:
+            raise OSError(damaged)
     return entries
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _write_entry(path: Path, entry: dict[str, Any], *, exclusive: bool = False) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if not exclusive:
+        _read_entries_unlocked(path, strict=True)
+    fd = os.open(path, flags | (os.O_EXCL if exclusive else os.O_APPEND), 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as stream:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        stream.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(fd)
+    _sync_directory(path.parent)
+
+
+def _recover_pending(path: Path) -> None:
+    """An interrupted request counts once, even if the final write had succeeded."""
+    pending = path.with_name(path.name + ".pending")
+    if not pending.exists():
+        return
+    rows = _read_entries_unlocked(pending, strict=True)
+    if len(rows) != 1 or not rows[0].get("id") or rows[0].get("status") != "purchase_uncertain":
+        raise OSError("Повреждена незавершённая запись журнала лицензий.")
+    entry = rows[0]
+    if not any(r.get("id") == entry["id"] for r in _read_entries_unlocked(path, strict=True)):
+        _write_entry(path, entry)
+    pending.unlink()
+    _sync_directory(path.parent)
 
 
 def _counts_toward_limit(entry: dict[str, Any]) -> bool:
@@ -506,7 +523,7 @@ def _coerce_price(price: Any) -> float | None:
         return None
     try:
         value = float(price)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if math.isnan(value) or math.isinf(value):
         return None  # NaN/inf не подтверждают «бесплатно»
@@ -523,35 +540,26 @@ def _check_unlocked(track_id: Any, price: Any, path: Path, daily_limit: int,
         return Verdict(False, "нет числового App Store ID (track_id) для purchase",
                        used_today, used_total)
     value = _coerce_price(price)
-    region_exception = False
-    if value is None:
-        # §1.14: ТОЛЬКО цена ровно None (ни один lookup её не дал) + явный флаг
-        # region_probe (строго True). Мусорная/NaN-цена исключение не открывает.
-        if price is None and region_unavailable is True:
-            region_exception = True
-        else:
-            return Verdict(False, "цена не подтверждена через lookup — лицензию не берём",
-                           used_today, used_total)
-    elif value > 0:
+    if value is None or value < 0 or (value == 0 and type(price) not in (float, int)):
+        return Verdict(False, "цена не подтверждена через lookup — лицензию не берём",
+                       used_today, used_total)
+    if value > 0:
         return Verdict(False, f"приложение платное (price={value}) — лицензию не берём",
                        used_today, used_total)
-    if region_exception and region_session is not None and region_session.attempted(track):
-        return Verdict(False, "попытка для этого приложения в этой сессии уже была — "
-                              "повторно не пробуем", used_today, used_total,
-                       code=REGION_ALREADY_ATTEMPTED, region_exception=True)
+    if region_unavailable:
+        return Verdict(False, "приложение недоступно в магазине аккаунта", used_today, used_total)
     if used_total >= total_limit:
         return Verdict(False, f"лимит лицензий исчерпан: всего {used_total}/{total_limit}",
-                       used_today, used_total, region_exception=region_exception)
+                       used_today, used_total)
     if used_today >= daily_limit:
         return Verdict(False, f"лимит лицензий за сутки исчерпан: {used_today}/{daily_limit}",
-                       used_today, used_total, region_exception=region_exception)
-    return Verdict(True, "ok", used_today, used_total, region_exception=region_exception)
+                       used_today, used_total)
+    return Verdict(True, "ok", used_today, used_total)
 
 
-def _record_unlocked(track_id: Any, bundle_id: str | None, storefront: str | None,
-                     path: Path, status: str, price: Any, mode: str | None,
-                     app_id: Any, now: Callable[[], dt.datetime],
-                     price_source: str | None = None) -> dict[str, Any]:
+def _journal_entry(track_id: Any, bundle_id: str | None, storefront: str | None,
+                   status: str, price: Any, mode: str | None,
+                   app_id: Any, now: Callable[[], dt.datetime]) -> dict[str, Any]:
     track = str(track_id) if track_id is not None else ""
     alias = str(app_id) if app_id is not None else track
     entry = {
@@ -565,11 +573,6 @@ def _record_unlocked(track_id: Any, bundle_id: str | None, storefront: str | Non
         "price": _coerce_price(price),
         "mode": mode,
     }
-    if price_source:  # только §1.14; у обычных записей поля нет (формат прежний)
-        entry["price_source"] = str(price_source)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return entry
 
 
@@ -620,12 +623,7 @@ def check_can_acquire(track_id: Any, price: Any, *,
                       region_session: RegionAttemptSession | None = None) -> Verdict:
     """Можно ли взять лицензию прямо сейчас. Не меняет журнал. Под блокировкой.
 
-    ``region_unavailable=True`` — region_probe дал DELISTED/NOT_IN_REGION (§1.14):
-    тогда price=None не отказ, а разрешение с ``Verdict.region_exception=True``.
-    Известная цена > 0 — отказ «платное» и с флагом. ``region_session`` (если
-    передан) — отказ code=REGION_ALREADY_ATTEMPTED, если попытка уже была.
-    Для показа кнопки «Поставить» этого достаточно; саму попытку делайте
-    через acquire_and_record().
+    Снятые с продажи приложения и неизвестная цена не допускают новых лицензий.
 
     Внимание о гонке: отдельный check + отдельный purchase + отдельный record НЕ
     атомарны между собой. Для атомарности используйте acquire_and_record().
@@ -658,17 +656,15 @@ def record_acquire(track_id: Any, bundle_id: str | None = None,
       status     — "acquired" | "acquired_download_failed" | "purchase_uncertain";
       price      — цена из lookup (обычно 0.0) или null;
       mode       — "gui" | "mock" | "real" | ... или null;
-      price_source — ТОЛЬКО у записей §1.14: "apple_fixed_0" (цена неизвестна,
-                   ipatool слал фиксированный 0, price=null). У обычных записей
-                   поля нет.
 
     Никаких Apple ID, паролей, токенов, UDID.
     """
 
     path = _resolve(journal_path)
     with journal_lock(path):
-        return _record_unlocked(track_id, bundle_id, storefront, path, status,
-                                price, mode, app_id, now)
+        entry = _journal_entry(track_id, bundle_id, storefront, status, price, mode, app_id, now)
+        _write_entry(path, entry)
+        return entry
 
 
 def record_void(target_id: Any = None, reason: str = "", *,
@@ -721,9 +717,7 @@ def record_void(target_id: Any = None, reason: str = "", *,
         "reason": reason,
     }
     with journal_lock(path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _write_entry(path, entry)
     return entry
 
 
@@ -772,9 +766,7 @@ def record_amend(target_id: Any, new_status: str, reason: str = "", *,
         known = {e.get("id") for e in _read_entries_unlocked(path)}
         if str(target_id) not in known:
             return None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _write_entry(path, entry)
     return entry
 
 
@@ -783,12 +775,12 @@ def _status_from_purchase(outcome: Any) -> str | None:
 
     Принимает: True/"ok"/"acquired" → "acquired"; "purchase_uncertain"/"uncertain"
     → "purchase_uncertain"; любой статус из ACQUIRED_STATUSES → он сам;
-    False/None/"failed"/"refused" → None (лицензии нет, в журнал не пишем).
+    False/"refused"/"failed" → None (нет лицензии), прочие ответы считаем неопределёнными.
     """
 
     if outcome is True:
         return "acquired"
-    if outcome in (False, None):
+    if outcome is False:
         return None
     text = str(outcome).strip().lower()
     if text in ("ok", "success", "acquired"):
@@ -797,34 +789,7 @@ def _status_from_purchase(outcome: Any) -> str | None:
         return "purchase_uncertain"
     if text in ACQUIRED_STATUSES:
         return text
-    return None  # "failed", "refused" и прочее — лицензия не взята
-
-
-_REFUSAL_OUTCOMES = frozenset({"failed", "refused", "apple_refused", "rejected"})
-
-
-def _region_status_from_purchase(outcome: Any) -> str | None:
-    """Исход purchase() на пути §1.14: "acquired" | "purchase_uncertain" | None (отказ).
-
-    Явный отказ — ТОЛЬКО False или строки "refused"/"failed"/"apple_refused"/
-    "rejected" (колбэк возвращает их, когда ipatool_api.classify_failure() дал код,
-    т.е. Apple прислала непустой FailureType). Явный успех — True/"ok"/"success"/
-    "acquired". Всё остальное, включая None и незнакомые строки, — неясно:
-    "purchase_uncertain" (считается в лимит).
-    """
-
-    if outcome is True:
-        return "acquired"
-    if outcome is False:
-        return None
-    if outcome is None:
-        return "purchase_uncertain"
-    text = str(outcome).strip().lower()
-    if text in ("ok", "success", "acquired"):
-        return "acquired"
-    if text in _REFUSAL_OUTCOMES:
-        return None
-    return "purchase_uncertain"
+    return None if text in ("refused", "failed") else "purchase_uncertain"
 
 
 def acquire_and_record(track_id: Any, price: Any, *,
@@ -854,28 +819,8 @@ def acquire_and_record(track_id: Any, price: Any, *,
     (used_today/used_total = -1: журнал не читали). Исключение из preflight
     пробрасывается, журнал тоже не тронут.
 
-    LEGAL.md §1.14 (``region_unavailable=True`` и ``price is None``):
-    ``region_session`` ОБЯЗАТЕЛЕН (иначе отказ code=REGION_SESSION_REQUIRED, до
-    preflight и журнала), ``preflight`` тоже ОБЯЗАТЕЛЕН (иначе отказ
-    code=REGION_PREFLIGHT_REQUIRED, до журнала и purchase(); §1.14 п.3). Порядок прежний: preflight → блокировка → цена/лимиты →
-    отметка попытки в сессии → purchase(). Исход трактует
-    _region_status_from_purchase(): взяли → "acquired", неясно → "purchase_uncertain"
-    (обе с price_source="apple_fixed_0", считаются); явный отказ → без записи,
-    allowed=True, recorded=False, code=APPLE_REFUSED. Исключение из purchase() →
-    запись "purchase_uncertain", затем исключение пробрасывается.
-    Если цена известна (0), флаг ничего не меняет: обычный путь без price_source.
+    Неизвестная цена и недоступная карточка запрещают новые лицензии.
     """
-
-    region_path = price is None and region_unavailable is True
-    if region_path and region_session is None:
-        return AcquireResult(False, False, None,
-                             "для удалённого приложения нужна сессия попыток (region_session)",
-                             -1, -1, None, code=REGION_SESSION_REQUIRED)
-    if region_path and preflight is None:
-        return AcquireResult(False, False, None,
-                             "для удалённого приложения нужен preflight "
-                             "(патченый ipatool, фиксированный price=0)",
-                             -1, -1, None, code=REGION_PREFLIGHT_REQUIRED)
 
     if preflight is not None:
         gate = preflight()
@@ -892,44 +837,22 @@ def acquire_and_record(track_id: Any, price: Any, *,
             return AcquireResult(False, False, None, verdict.reason,
                                  verdict.used_today, verdict.used_total, None,
                                  code=verdict.code)
-        if verdict.region_exception:
-            return _region_attempt_unlocked(track_id, price, path, verdict, purchase,
-                                            region_session, bundle_id, storefront,
-                                            mode, app_id, now)
+        # Durably reserve a slot before starting the external operation. An
+        # interrupted write is reconciled under this same lock on the next use.
+        _read_entries_unlocked(path, strict=True)
+        pending = path.with_name(path.name + ".pending")
+        entry = _journal_entry(track_id, bundle_id, storefront, "purchase_uncertain",
+                               price, mode, app_id, now)
+        _write_entry(pending, entry, exclusive=True)
         outcome = purchase()
         status = _status_from_purchase(outcome)
+        if status is not None:
+            entry["status"] = status
+            _write_entry(path, entry)
+        pending.unlink()
+        _sync_directory(path.parent)
         if status is None:
-            return AcquireResult(True, False, None,
-                                 "purchase не выдал лицензию",
+            return AcquireResult(True, False, None, "purchase не выдал новую лицензию",
                                  verdict.used_today, verdict.used_total, None)
-        entry = _record_unlocked(track_id, bundle_id, storefront, path, status,
-                                 price, mode, app_id, now)
         used_today, used_total = _read_counts_unlocked(path, now)
         return AcquireResult(True, True, status, "ok", used_today, used_total, entry)
-
-
-def _region_attempt_unlocked(track_id: Any, price: Any, path: Path, verdict: Verdict,
-                             purchase: Callable[[], Any],
-                             region_session: RegionAttemptSession | None,
-                             bundle_id: str | None, storefront: str | None,
-                             mode: str | None, app_id: Any,
-                             now: Callable[[], dt.datetime]) -> AcquireResult:
-    """Попытка §1.14 (вызывается под journal_lock после всех проверок)."""
-
-    assert region_session is not None  # проверено в acquire_and_record
-    region_session.mark(track_id)        # одна попытка за сессию при любом исходе
-    try:
-        outcome = purchase()
-    except BaseException:
-        _record_unlocked(track_id, bundle_id, storefront, path, "purchase_uncertain",
-                         price, mode, app_id, now, PRICE_SOURCE_APPLE_FIXED_0)
-        raise
-    status = _region_status_from_purchase(outcome)
-    if status is None:
-        return AcquireResult(True, False, None, "Apple не выдала лицензию",
-                             verdict.used_today, verdict.used_total, None,
-                             code=APPLE_REFUSED)
-    entry = _record_unlocked(track_id, bundle_id, storefront, path, status,
-                             price, mode, app_id, now, PRICE_SOURCE_APPLE_FIXED_0)
-    used_today, used_total = _read_counts_unlocked(path, now)
-    return AcquireResult(True, True, status, "ok", used_today, used_total, entry)

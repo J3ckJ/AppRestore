@@ -58,19 +58,19 @@ class HttpSafetyAndCacheTests(unittest.TestCase):
         )
         with (
             mock.patch("apprestore_core.catalog.time.monotonic", side_effect=lambda: clock[0]),
-            mock.patch("urllib.request.urlopen", responses),
+            mock.patch("apprestore_core.public_http.open_public", responses),
         ):
-            first = catalog._http_json("https://example.test/cache-positive")
+            first = catalog._http_json("https://itunes.apple.com/cache-positive")
             self.assertIsInstance(first, dict)
             first["results"][0]["trackId"] = 1
 
             clock[0] = 399.0
-            second = catalog._http_json("https://example.test/cache-positive")
+            second = catalog._http_json("https://itunes.apple.com/cache-positive")
             self.assertEqual(second["results"][0]["trackId"], 123456789)
             self.assertEqual(responses.call_count, 1)
 
             clock[0] = 401.0
-            catalog._http_json("https://example.test/cache-positive")
+            catalog._http_json("https://itunes.apple.com/cache-positive")
             self.assertEqual(responses.call_count, 2)
 
     def test_empty_json_has_only_short_negative_ttl(self) -> None:
@@ -85,15 +85,15 @@ class HttpSafetyAndCacheTests(unittest.TestCase):
         )
         with (
             mock.patch("apprestore_core.catalog.time.monotonic", side_effect=lambda: clock[0]),
-            mock.patch("urllib.request.urlopen", responses),
+            mock.patch("apprestore_core.public_http.open_public", responses),
         ):
-            first = catalog._http_json("https://example.test/cache-negative")
+            first = catalog._http_json("https://itunes.apple.com/cache-negative")
             self.assertEqual(first["results"], [])
             clock[0] = 14.0
-            catalog._http_json("https://example.test/cache-negative")
+            catalog._http_json("https://itunes.apple.com/cache-negative")
             self.assertEqual(responses.call_count, 1)
             clock[0] = 16.0
-            refreshed = catalog._http_json("https://example.test/cache-negative")
+            refreshed = catalog._http_json("https://itunes.apple.com/cache-negative")
             self.assertEqual(refreshed["results"][0]["trackId"], 123456789)
             self.assertEqual(responses.call_count, 2)
 
@@ -110,11 +110,11 @@ class HttpSafetyAndCacheTests(unittest.TestCase):
                 _FakeResponse(b"[1, 2, 3]"),
             ]
         )
-        with mock.patch("urllib.request.urlopen", responses):
-            self.assertIsNone(catalog._http_json("https://example.test/html"))
-            self.assertIsNone(catalog._http_json("https://example.test/large"))
-            self.assertIsNone(catalog._http_json("https://example.test/declared"))
-            self.assertIsNone(catalog._http_json("https://example.test/array"))
+        with mock.patch("apprestore_core.public_http.open_public", responses):
+            self.assertIsNone(catalog._http_json("https://itunes.apple.com/html"))
+            self.assertIsNone(catalog._http_json("https://itunes.apple.com/large"))
+            self.assertIsNone(catalog._http_json("https://itunes.apple.com/declared"))
+            self.assertIsNone(catalog._http_json("https://itunes.apple.com/array"))
 
     def test_html_fetch_rejects_non_html_and_oversized_body(self) -> None:
         too_large = b"x" * (web_discovery._NETWORK_TEXT_LIMIT + 1)
@@ -124,9 +124,9 @@ class HttpSafetyAndCacheTests(unittest.TestCase):
                 _FakeResponse(too_large, content_type="text/html"),
             ]
         )
-        with mock.patch("urllib.request.urlopen", responses):
-            self.assertIsNone(web_discovery._http_text("https://example.test/json"))
-            self.assertIsNone(web_discovery._http_text("https://example.test/huge"))
+        with mock.patch("apprestore_core.public_http.open_public", responses):
+            self.assertIsNone(web_discovery._http_text("https://itunes.apple.com/json"))
+            self.assertIsNone(web_discovery._http_text("https://itunes.apple.com/huge"))
 
     def test_ttl_cache_is_lru_bounded(self) -> None:
         cache = catalog._BoundedTtlCache(max_entries=2, clock=lambda: 0.0)
@@ -447,7 +447,8 @@ class ConcurrentSearchTests(unittest.TestCase):
                 return_value=None,
             ),
         ):
-            apps = catalog.search_app_catalogs("Alpha", limit=2)
+            with mock.patch.dict("os.environ", APPRESTORE_EXTERNAL_SEARCH="1"):
+                apps = catalog.search_app_catalogs("Alpha", limit=2)
 
         self.assertEqual(maximum_active, 2)
         self.assertEqual(

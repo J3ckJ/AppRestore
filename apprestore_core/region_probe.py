@@ -34,9 +34,8 @@
 from __future__ import annotations
 
 import enum
-import json
+from . import public_http
 import logging
-import math
 import re
 import threading
 import time
@@ -58,7 +57,7 @@ BATCH_SIZE = 50                 # id в одном запросе lookup (id=1,2
 MIN_INTERVAL_S = 1.0            # не чаще 1 запроса в секунду
 TIMEOUT_S = 10.0
 POSITIVE_TTL_S = 24 * 3600      # «есть в витрине» — кэш на сутки
-NEGATIVE_TTL_S = 6 * 3600       # «нет в витрине» — кэш на 6 часов
+NEGATIVE_TTL_S = 300            # A partial response should not suppress an app for hours.
 MAX_IDS_PER_CALL = 2000         # защита от использования как обхода каталога
 USER_AGENT = "AppRestore-region-probe/1"
 HEADERS: Mapping[str, str] = {"User-Agent": USER_AGENT, "Accept": "application/json"}
@@ -139,14 +138,12 @@ Fetcher = Callable[[str, Mapping[str, str], float], bytes]
 
 def _default_fetcher(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
     # Собственный opener: без HTTPCookieProcessor, без auth-хендлеров.
-    opener = urllib.request.build_opener()
-    opener.addheaders = []  # убрать дефолтный Python-urllib UA, ставим свои
+    from .public_http import open_public, read_limited
+
     req = urllib.request.Request(url, headers=dict(headers), method="GET")
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise LookupError_(f"HTTP {resp.status}")
-            return resp.read()
+        with open_public(req, timeout=timeout, hosts=("itunes.apple.com",)) as resp:
+            return read_limited(resp)
     except urllib.error.HTTPError as exc:
         raise LookupError_(f"HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -164,8 +161,8 @@ def _norm_price(value: object) -> Optional[float]:
     """Цена из ответа lookup: конечное число >= 0, иначе None (неизвестна)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    p = float(value)
-    return p if math.isfinite(p) and p >= 0 else None
+    from .public_http import price
+    return price(value)
 
 
 def _norm_track_id(value: object) -> Optional[int]:
@@ -251,10 +248,7 @@ class RegionProbe:
         self.requests_made += 1
         raw = self._fetch(f"{LOOKUP_URL}?{query}", HEADERS, self._timeout)
         try:
-            data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-            results = data["results"]
-            if not isinstance(results, list):
-                raise TypeError
+            results = public_http.result_rows(public_http.parse_json(raw))
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             raise LookupError_("bad JSON") from None
         wanted = set(ids)
@@ -264,10 +258,9 @@ class RegionProbe:
                 continue
             tid = _norm_track_id(item.get("trackId"))
             if tid in wanted:
-                price = _norm_price(item.get("price"))
-                prev = found.get(tid)
-                # дубликаты в ответе: берём большую известную цену (осторожнее)
-                found[tid] = price if prev is None else (prev if price is None else max(prev, price))
+                if tid in found:
+                    raise LookupError_("conflicting lookup rows")
+                found[tid] = _norm_price(item.get("price"))
         return found
 
     def _presence(self, ids: list[int], country: str,

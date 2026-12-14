@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import stat
 from importlib import metadata as package_metadata
 import importlib.util
 import json
@@ -16,17 +18,18 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping
 
-from .catalog import CatalogError, parse_json_output, parse_udids
+from .account_state import active_email, live_dir, session_lock
+from .catalog import CatalogError, UDID_RE, installation_in_progress, parse_json_output, parse_udids
 from .command import CommandError, Runner
 from .frozen import frozen_module_command, is_frozen
 from . import __version__
 from .models import Device, DeviceAppState, DoctorCheck, RedownloadRequestState
 from .paths import (
+    IPATOOL_BUILD,
     ipatool_sap_assets_dir,
     ipatool_sap_runtime_dir,
     macos_system_proxy,
     resolve_tool,
-    proxy_is_reachable,
     resolve_windows_system_tool,
     windows_system_proxy,
 )
@@ -47,7 +50,9 @@ def _public_tool_failure(*chunks: str) -> str:
     it can explain.
     """
 
-    text = " ".join(" ".join(chunks).split())
+    from .ipatool_api import scrub_line
+
+    text = " ".join(scrub_line(" ".join(chunks)).split()).replace("<email>", "[email]")
     if not text:
         return ""
     text = re.sub(r"[\w.+\-]+@[\w.\-]+", "[email]", text)
@@ -79,14 +84,20 @@ class InstallRequestState(str, Enum):
     COMPLETED = "completed"
     FAILED_BEFORE_REQUEST = "failed-before-request"
     INDETERMINATE = "indeterminate"
+    REJECTED = "rejected"
+
+
+def _device_refused(exc: Exception) -> bool:
+    # In pymobiledevice3 10.1.0 only a terminal Error response carries
+    # details. The same exception without args means Complete was missing.
+    try:
+        from pymobiledevice3.exceptions import AppInstallError
+    except ImportError:
+        return False
+    return isinstance(exc, AppInstallError) and bool(exc.args)
 
 
 IPATOOL_VERSION = "2.8.1"
-# Хеш windows-amd64.tar.gz сборки ipatool 2.8.1 + патчи AppRestore (новый вход Apple).
-# Проверяется установщиком до распаковки. Не сверять им извлечённый ipatool.exe.
-IPATOOL_WINDOWS_AMD64_ARCHIVE_SHA256 = (
-    "0c5165292d7d17371e9401599c00f4bbc615e75cf9265ffa586266336c48beee"
-)
 # ipatool >= 2.4 подписывает запросы авторизации App Store через SAP, а сам
 # подписчик исполняется в эмуляторе Unicorn. Его shared library не входит в
 # релиз ipatool: она скачивается и кэшируется при первом входе в Apple ID.
@@ -112,36 +123,9 @@ IPATOOL_SAP_RUNTIME_LIBRARIES = (
 )
 # Первый вход = загрузка SAP-рантайма + ручной ввод пароля и 2FA.
 IPATOOL_LOGIN_TIMEOUT_SECONDS = 1800
-# Обратная совместимость со старым именем константы.
-IPATOOL_WINDOWS_AMD64_SHA256 = IPATOOL_WINDOWS_AMD64_ARCHIVE_SHA256
-
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
 )
-_ACTIVE_INSTALL_STATES = frozenset(
-    {
-        "download",
-        "downloadpending",
-        "downloadqueued",
-        "downloading",
-        "downloadinprogress",
-        "install",
-        "installpending",
-        "installqueued",
-        "installing",
-        "installationinprogress",
-        "installinprogress",
-        "pendingdownload",
-        "pendinginstall",
-        "progress",
-        "queued",
-        "waiting",
-        "waitingfordownload",
-        "waitingforinstall",
-    }
-)
-
-
 class AppRestoreTools:
     def __init__(
         self,
@@ -150,14 +134,15 @@ class AppRestoreTools:
         json_output: bool = False,
     ) -> None:
         self.runner = runner or Runner()
+        self.staging_cache: Path | None = None
+        self.staging_warning = ""
+        self._pending_cleanup: dict[str, set[str]] = {}
         self.json_output = json_output
+        self.expected_account = ""
         # После успешного login не запускаем лишний процесс `auth info`:
         # официальный ipatool хранит passphrase только в памяти одного
         # процесса и на Windows спросил бы его снова.
         self._ipatool_session_authenticated = False
-        # Прокси для ipatool разрешаем один раз за процесс: проба сокета
-        # не должна повторяться перед каждым вызовом.
-        self._ipatool_proxy_env: dict[str, str] | None = None
         # auth info is a process spawn. The country does not change until
         # the next login or revoke, so Find must not ask for it per app.
         self._account_country: str | None = None
@@ -170,9 +155,8 @@ class AppRestoreTools:
         серверам Apple дольше десятисекундного таймаута Go, прямое соединение
         падает с `TLS handshake timeout`, а через системный прокси проходит.
         """
-        if self._ipatool_proxy_env is None:
-            self._ipatool_proxy_env = self._resolve_ipatool_proxy_env()
-        return self._ipatool_proxy_env
+        # System proxy settings can change between commands.
+        return self._resolve_ipatool_proxy_env()
 
     @staticmethod
     def _resolve_ipatool_proxy_env() -> dict[str, str]:
@@ -186,11 +170,7 @@ class AppRestoreTools:
         if not system:
             return {}
         url, bypass = system
-        # Системный прокси часто указывает на локальный VPN-клиент, который
-        # может быть выключен. Подставлять его вслепую нельзя: это сломает то,
-        # что до сих пор работало напрямую.
-        if not proxy_is_reachable(url):
-            return {}
+        # Do not turn a stopped local proxy into an implicit direct connection.
         return {"HTTP_PROXY": url, "HTTPS_PROXY": url, "NO_PROXY": bypass}
 
     def _tool(self, name: str) -> str:
@@ -257,10 +237,10 @@ class AppRestoreTools:
         checks = [
             DoctorCheck(
                 "Python runtime",
-                (3, 10) <= sys.version_info[:2] < (3, 14),
+                (3, 11) <= sys.version_info[:2] < (3, 14),
                 (
                     f"{platform.python_version()} at "
-                    f"{Path(sys.executable).resolve()} (supported: 3.10-3.13)"
+                    f"{Path(sys.executable).resolve()} (supported: 3.11-3.13)"
                 ),
             ),
             DoctorCheck(
@@ -289,7 +269,15 @@ class AppRestoreTools:
             )
             port_ok, port_detail = self._apple_usbmux_port()
             checks.append(DoctorCheck("Apple usbmux (127.0.0.1:27015)", port_ok, port_detail))
-        return checks
+        from .ipatool_api import scrub_line
+
+        # Support reports should never identify the home folder or include a
+        # source URL (which can itself embed user information).
+        home = str(Path.home())
+        return [
+            DoctorCheck(check.name, check.ok, scrub_line(check.detail.replace(home, "~")), check.required)
+            for check in checks
+        ]
 
     @staticmethod
     def _ipatool_sap_runtime_check() -> DoctorCheck:
@@ -337,7 +325,7 @@ class AppRestoreTools:
         """Сообщить, лежат ли в кэше ассеты Apple для SAP-подписчика.
 
         Подписчику мало Unicorn: он ещё вытягивает несколько приватных
-        фреймворков из пакета обновления macOS на swcdn.apple.com. Это второй
+        фреймворков из пакета обновления macOS на updates.cdn-apple.com. Это второй
         сетевой поход первого входа, и падает он отдельно от первого.
         """
         root = ipatool_sap_assets_dir()
@@ -363,7 +351,7 @@ class AppRestoreTools:
             False,
             (
                 f"not cached at {root} (missing: {', '.join(missing)}); the "
-                "first Apple ID login fetches them from swcdn.apple.com"
+                "first Apple ID login fetches them from updates.cdn-apple.com"
             ),
             required=False,
         )
@@ -378,7 +366,7 @@ class AppRestoreTools:
         """
         inherited = next(
             (
-                f"{name}={os.environ[name]}"
+                name
                 for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
                 if os.environ.get(name)
             ),
@@ -396,19 +384,7 @@ class AppRestoreTools:
             return DoctorCheck(
                 "ipatool proxy",
                 True,
-                f"system proxy {injected} is up and passed to ipatool",
-                required=False,
-            )
-        system = windows_system_proxy() or macos_system_proxy()
-        if system:
-            return DoctorCheck(
-                "ipatool proxy",
-                False,
-                (
-                    f"system is configured for proxy {system[0]}, but nothing "
-                    "is listening there, so ipatool connects directly; start "
-                    "the proxy if Apple hosts time out during TLS handshake"
-                ),
+                "system proxy configuration passed to ipatool",
                 required=False,
             )
         return DoctorCheck(
@@ -434,16 +410,14 @@ class AppRestoreTools:
             )
 
         editable = False
-        source = ""
         if direct_url_text:
             try:
                 direct_url = json.loads(direct_url_text)
                 editable = bool(
                     direct_url.get("dir_info", {}).get("editable")
                 )
-                source = str(direct_url.get("url") or "")
             except (AttributeError, json.JSONDecodeError):
-                source = "invalid direct_url.json"
+                pass
 
         matches = installed_version == __version__
         detail = (
@@ -451,7 +425,7 @@ class AppRestoreTools:
             f"python={Path(sys.executable).resolve()}; package={runtime_path}"
         )
         if editable:
-            detail += f"; editable source={source or 'unknown'}"
+            detail += "; editable source=<private>"
         return DoctorCheck(
             "AppRestore runtime",
             matches and not editable,
@@ -463,7 +437,7 @@ class AppRestoreTools:
 
     def _ipatool_check(self, executable: str | None) -> tuple[bool, str]:
         if not executable:
-            return False, "not found"
+            return False, f"AppRestore ipatool {IPATOOL_BUILD} missing or incompatible"
         path = Path(executable)
         try:
             result = self.runner.run([executable, "--version"], timeout=30)
@@ -472,20 +446,8 @@ class AppRestoreTools:
         version_text = f"{result.stdout} {result.stderr}".strip()
         if result.returncode != 0:
             return False, f"{path} (version check failed)"
-        version_tokens = {
-            match.group("version")
-            for match in re.finditer(
-                r"(?<![\w.])v?(?P<version>\d+\.\d+\.\d+)"
-                r"(?![\w.+-])",
-                version_text,
-                flags=re.IGNORECASE,
-            )
-        }
-        if IPATOOL_VERSION not in version_tokens:
-            return False, (
-                f"{path} ({version_text or 'version unknown'}; "
-                f"expected {IPATOOL_VERSION})"
-            )
+        if version_text != f"ipatool version {IPATOOL_BUILD}":
+            return False, f"{path} (expected AppRestore ipatool {IPATOOL_BUILD})"
         return True, f"{path} ({version_text})"
 
     def _apple_mobile_device_service(self) -> tuple[bool, str]:
@@ -704,6 +666,8 @@ class AppRestoreTools:
                 if not getattr(device, "is_usb", False):
                     continue
                 serial = str(getattr(device, "serial", "") or "").strip()
+                if serial and not UDID_RE.fullmatch(serial):
+                    raise CatalogError("invalid USB device identifier")
                 if serial and serial not in result:
                     result.append(serial)
             return result
@@ -896,7 +860,9 @@ class AppRestoreTools:
         try:
             asyncio.run(asyncio.wait_for(_run(), timeout=60))
             return RedownloadRequestState.COMPLETED
-        except Exception:
+        except Exception as exc:
+            if request_started and _device_refused(exc):
+                return RedownloadRequestState.REJECTED
             return (
                 RedownloadRequestState.INDETERMINATE
                 if request_started
@@ -908,6 +874,8 @@ class AppRestoreTools:
         if not isinstance(payload, dict):
             return None
         info = payload.get(bundle_id)
+        if bundle_id in payload and not isinstance(info, Mapping):
+            raise CatalogError("device app lookup returned a malformed record")
         if isinstance(info, Mapping):
             embedded_bundle_id = info.get("CFBundleIdentifier")
             if embedded_bundle_id is not None and embedded_bundle_id != bundle_id:
@@ -925,20 +893,7 @@ class AppRestoreTools:
 
     @staticmethod
     def _app_state_from_record(info: Mapping[str, Any]) -> DeviceAppState:
-        semantic_states = {
-            re.sub(r"[^a-z0-9]+", "", str(info.get(key) or "").casefold())
-            for key in (
-                "DownloadState",
-                "InstallState",
-                "ApplicationState",
-                "PlaceholderState",
-            )
-        }
-        if (
-            info.get("IsInstalling") is True
-            or info.get("IsDownloading") is True
-            or bool(semantic_states & _ACTIVE_INSTALL_STATES)
-        ):
+        if installation_in_progress(info):
             return DeviceAppState.DOWNLOADING
 
         placeholder = bool(
@@ -948,14 +903,21 @@ class AppRestoreTools:
         )
         if placeholder:
             return DeviceAppState.OFFLOADED
+        if (not info.get("CFBundleIdentifier")
+                or str(info.get("ApplicationType") or "").casefold() != "user"
+                or any(str(info.get(key, "")).casefold() in {"failed", "notinstalled", "error"}
+                       for key in ("ApplicationState", "InstallState", "DownloadState"))):
+            return DeviceAppState.UNKNOWN
         return DeviceAppState.INSTALLED
 
     def device_app_snapshot(
         self,
         udid: str,
         bundle_id: str,
+        *,
+        build_number_only: bool = False,
     ) -> tuple[DeviceAppState, str | None]:
-        """Read one bundle's state and visible version with a small lookup."""
+        """Read one bundle and the same version field used by the IPA."""
 
         try:
             payload = self._list_apps_with_metadata(
@@ -972,16 +934,11 @@ class AppRestoreTools:
         if info is None:
             return DeviceAppState.ABSENT, None
 
-        version: str | None = None
-        for key in ("CFBundleShortVersionString", "CFBundleVersion"):
-            candidate = self._terminal_text(
-                info.get(key),
-                fallback="",
-                max_length=128,
-            )
-            if candidate:
-                version = candidate
-                break
+        key = "CFBundleVersion" if build_number_only else "CFBundleShortVersionString"
+        raw_version = info.get(key)
+        version = None
+        if isinstance(raw_version, str) and raw_version.isprintable() and len(raw_version) <= 128:
+            version = raw_version.strip() or None
         return self._app_state_from_record(info), version
 
     def device_app_state(self, udid: str, bundle_id: str) -> DeviceAppState:
@@ -995,9 +952,86 @@ class AppRestoreTools:
 
         return self.device_app_state(udid, bundle_id) is not DeviceAppState.INSTALLED
 
+    def _cleanup_directory(self, udid: str, *, create: bool = False) -> Path | None:
+        """A private record of UUIDs, without raw serials or local IPA paths."""
+        if self.staging_cache is None:
+            return None
+        directory = self.staging_cache / "device-staging" / hashlib.sha256(udid.encode()).hexdigest()
+        for part in (self.staging_cache, directory.parent, directory):
+            try:
+                if create:
+                    part.mkdir(mode=0o700, exist_ok=True)
+                st = part.lstat()
+            except OSError:
+                return None
+            if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+                return None
+            if os.name == "posix" and (st.st_uid != os.getuid() or st.st_mode & 0o022):
+                return None
+        return directory
+
+    def _staging_notice(self, message: str) -> None:
+        self.staging_warning = message
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+
+    async def _remove_staged_ipa(self, afc: Any, udid: str, token: str) -> None:
+        """Never enumerate the phone or delete unknown files or directories."""
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            return
+        remote_path = f"/PublicStaging/AppRestore/{token}.ipa"
+        pending = self._pending_cleanup.setdefault(udid, set())
+        try:
+            removed = await asyncio.wait_for(afc.rm_single(remote_path, force=True), 10)
+            if removed is False and callable(getattr(afc, "exists", None)):
+                removed = not await asyncio.wait_for(afc.exists(remote_path), 5)
+        except Exception:
+            removed = False
+        if removed is False:
+            pending.add(token)
+            self._staging_notice("Не удалось удалить временный IPA с устройства. "
+                                 "Повторим очистку при следующей установке на него.")
+        else:
+            pending.discard(token)
+        directory = self._cleanup_directory(udid, create=removed is False)
+        if directory is not None:
+            marker = directory / token
+            try:
+                if removed is False:
+                    marker.touch(mode=0o600, exist_ok=False)
+                else:
+                    marker.unlink(missing_ok=True)
+                    directory.rmdir()  # only if no other cleanup is pending
+            except OSError:
+                pass  # A cache error cannot change the install outcome.
+
+    async def _retry_staged_cleanup(self, afc: Any, udid: str) -> None:
+        pending = set(self._pending_cleanup.get(udid, ()))
+        directory = self._cleanup_directory(udid)
+        if directory is not None:
+            try:
+                for marker in directory.iterdir():
+                    if re.fullmatch("[0-9a-f]{32}", marker.name) and stat.S_ISREG(marker.lstat().st_mode):
+                        pending.add(marker.name)
+            except OSError:
+                pass
+        for token in sorted(pending)[:8]:
+            await self._remove_staged_ipa(afc, udid, token)
+
+    @staticmethod
+    async def _check_device_space(afc: Any, ipa: Path) -> None:
+        try:
+            info = await afc.get_device_info()
+            free = int(str(info["FSFreeBytes"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return  # Some iOS versions do not report free bytes through AFC.
+        if 0 <= free < ipa.stat().st_size + 16 * 1024 * 1024:
+            raise ToolUnavailable("Недостаточно места для временной копии IPA на устройстве.")
+
     def install_ipa(self, udid: str, ipa: Path) -> InstallRequestState:
         """Install an IPA without turning an ambiguous transport loss into a retry."""
 
+        self.staging_warning = ""
         try:
             from pymobiledevice3.lockdown import create_using_usbmux
             from pymobiledevice3.services.afc import AfcService
@@ -1038,7 +1072,8 @@ class AppRestoreTools:
             async def install_streaming() -> None:
                 nonlocal request_started
                 remote_dir = "/PublicStaging/AppRestore"
-                remote_path = f"{remote_dir}/{uuid.uuid4().hex}.ipa"
+                token = uuid.uuid4().hex
+                remote_path = f"{remote_dir}/{token}.ipa"
                 async with (
                     await create_using_usbmux(
                         serial=udid,
@@ -1048,6 +1083,9 @@ class AppRestoreTools:
                     InstallationProxyService(lockdown) as installation_proxy,
                 ):
                     await afc.makedirs(remote_dir)
+                    await self._retry_staged_cleanup(afc, udid)
+                    await self._check_device_space(afc, ipa)
+                    terminal = False
                     try:
                         await afc.push(
                             str(ipa),
@@ -1066,16 +1104,26 @@ class AppRestoreTools:
                             None,
                             remote_path,
                         )
+                        terminal = True
+                    except Exception as exc:
+                        terminal = _device_refused(exc)
+                        raise
                     finally:
-                        try:
-                            await afc.rm_single(remote_path, force=True)
-                        except Exception:
-                            pass
+                        if not request_started or terminal:
+                            await self._remove_staged_ipa(afc, udid, token)
+                        else:
+                            # iOS might still be consuming the file. Never
+                            # schedule deletion of an unconfirmed operation.
+                            self._staging_notice("Установка не подтверждена. На устройстве мог остаться временный IPA.")
 
             try:
                 asyncio.run(asyncio.wait_for(install_streaming(), timeout=1800))
                 return InstallRequestState.COMPLETED
-            except Exception:
+            except ToolUnavailable:
+                raise
+            except Exception as exc:
+                if request_started and _device_refused(exc):
+                    return InstallRequestState.REJECTED
                 return (
                     InstallRequestState.INDETERMINATE
                     if request_started
@@ -1104,6 +1152,11 @@ class AppRestoreTools:
             )
         return InstallRequestState.FAILED_BEFORE_REQUEST
 
+    def _require_current_profile(self) -> None:
+        if self.expected_account and active_email().casefold() != self.expected_account.casefold():
+            raise ToolUnavailable("Сессия Apple ID изменилась. Проверьте активный аккаунт и повторите.")
+
+    @session_lock()
     def ipatool_authenticated(self) -> bool:
         if self._ipatool_session_authenticated:
             return True
@@ -1122,10 +1175,15 @@ class AppRestoreTools:
             return True
         return False
 
+    @session_lock()
     def ipatool_auth_info(self) -> dict[str, Any] | None:
         ipatool = resolve_tool("ipatool")
         if not ipatool:
             return None
+        # Capturing both streams for JSON would also hide the file-keyring
+        # prompt. GUI runners supply their passphrase privately over stdin.
+        if type(self.runner) is Runner and sys.stdin and sys.stdin.isatty() and (live_dir() / "account").is_file():
+            print("Введите пароль локальной связки ipatool для проверки Apple ID.", file=sys.stderr, flush=True)
         result = self.runner.run(
             self._ipatool_cmd("--format", "json", "auth", "info"),
             # stdout нужен вызывающему коду как JSON. Runner перенаправляет
@@ -1162,10 +1220,11 @@ class AppRestoreTools:
         self._account_country = country or None
         return payload
 
-    def ipatool_login(self, email: str) -> None:
+    @session_lock()
+    def ipatool_login(self, email: str | None) -> None:
         self._account_country = None
         result = self.runner.run(
-            self._ipatool_cmd("auth", "login", "--email", email),
+            self._ipatool_cmd("auth", "login", *(("--email", email) if email else ())),
             capture=False,
             output_to_stderr=self.json_output,
             # ipatool >= 2.4 сначала поднимает SAP-подписчик: на первом входе он
@@ -1179,8 +1238,11 @@ class AppRestoreTools:
             raise ToolUnavailable("ipatool authentication failed")
         self._ipatool_session_authenticated = True
 
+    @session_lock()
     def ipatool_revoke(self) -> None:
         self._account_country = None
+        self._ipatool_session_authenticated = False
+        self.expected_account = ""
         result = self.runner.run(
             self._ipatool_cmd("auth", "revoke"),
             capture=False,
@@ -1192,6 +1254,7 @@ class AppRestoreTools:
         if result.returncode != 0:
             raise ToolUnavailable("ipatool revoke failed")
 
+    @session_lock()
     def download_ipa(
         self,
         output: Path,
@@ -1204,6 +1267,7 @@ class AppRestoreTools:
         A license is a separate ``purchase_license`` step that the caller
         takes first.
         """
+        self._require_current_profile()
         if bool(bundle_id) == bool(store_id):
             raise ValueError("provide exactly one of bundle_id or store_id")
         args = self._ipatool_cmd("download")
@@ -1235,8 +1299,10 @@ class AppRestoreTools:
             raise ToolUnavailable(detail)
         return True
 
+    @session_lock()
     def probe_download(self, store_id: str, *, version_id: str = "") -> dict[str, object]:
         """Read product metadata only; no purchase, package download or install."""
+        self._require_current_profile()
         from .download_probe import positive_id, sanitize_download_probe
 
         store_id = positive_id(store_id)
@@ -1255,6 +1321,7 @@ class AppRestoreTools:
         except (CatalogError, ValueError, TypeError) as exc:
             raise ToolUnavailable("Проверка загрузки вернула некорректный ответ.") from exc
 
+    @session_lock()
     def purchase_license(self, store_id: str, *, grant: object) -> dict[str, Any]:
         """``ipatool --format json purchase --app-id N``: take a free license.
 
@@ -1270,9 +1337,15 @@ class AppRestoreTools:
         store_id = str(store_id or "").strip()
         if not store_id.isdigit() or int(store_id) <= 0:
             raise ValueError("store_id must be a positive integer")
-        require_grant(grant, store_id)
+        binding = require_grant(grant, store_id)
         self.last_purchase_diagnostic = {"appId": store_id, "attempts": []}
-        args = self._ipatool_cmd("--format", "json", "purchase", "--app-id", store_id)
+        args = self._ipatool_cmd(
+            "--format", "json", "purchase",
+            "--expected-account-sha256", binding.account_hash,
+            "--expected-country", binding.country,
+            "--expected-bundle-id", binding.bundle_id,
+            "--app-id", store_id,
+        )
         result = self.runner.run(
             args,
             capture=True,
@@ -1299,6 +1372,11 @@ class AppRestoreTools:
                 payload = parsed
                 break
         if result.returncode != 0 or payload.get("success") is not True:
+            if (result.returncode != 0 and payload.get("success") is False
+                    and payload.get("notSubmitted") is True and not self.last_purchase_diagnostic["attempts"]):
+                from .license_gate import LicenseDenied
+
+                raise LicenseDenied("Проверка аккаунта или цены не пройдена. Лицензия не запрашивалась.")
             error = payload.get("error")
             detail = (
                 _public_tool_failure(f'error="{error}"')
@@ -1306,6 +1384,12 @@ class AppRestoreTools:
                 else _public_tool_failure(result.stderr, result.stdout)
             )
             raise ToolUnavailable(detail or "ipatool purchase failed")
+        attempts = self.last_purchase_diagnostic["attempts"]
+        owned = payload.get("alreadyOwned")
+        if (str(payload.get("appId")) != store_id or type(owned) is not bool or len(attempts) != 1
+                or attempts[0].get("outcome") != ("already_owned" if owned else "granted")
+                or attempts[0].get("httpStatus") != 200):
+            raise ToolUnavailable("purchase response unconfirmed")
         return payload
 
     #: Макс's IpatoolClient per binary path: its capability probes are cached on it.
@@ -1332,7 +1416,7 @@ class AppRestoreTools:
         from .ipatool_api import MESSAGES_RU, ErrorCode
 
         client = self.ipatool_client()
-        if client is None:
+        if client is None or not client.supports_purchase_binding():
             return MESSAGES_RU[ErrorCode.NEEDS_PATCHED_BUILD]
         return client.license_preflight()
 
@@ -1364,6 +1448,7 @@ class AppRestoreTools:
             self._account_country = country
         return country
 
+    @session_lock()
     def search_apps(self, term: str, *, limit: int = 10) -> list[dict[str, str]]:
         """Search App Store via ipatool; may prompt for keychain passphrase."""
         query = term.strip()

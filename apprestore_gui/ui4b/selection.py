@@ -7,13 +7,11 @@ list model and forwards clicks back here.
 from __future__ import annotations
 
 import html
-import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from dataclasses import replace
-
+from apprestore_core.known_apps import parse_app_store_id
 from apprestore_gui.ui4b.region import IPA_LINK
 from apprestore_gui.ui4b.component import COMPONENT_NOTE, HOWTO_LINK
 
@@ -41,8 +39,6 @@ CHECK_OFF = "off"
 CHECK_MIXED = "mixed"
 CHECK_DISABLED = "disabled"
 
-_STORE_URL = re.compile(r"(?:apps\.apple\.com/\S*?/id|^id)(\d{5,})", re.IGNORECASE)
-
 
 @dataclass(frozen=True)
 class Match:
@@ -66,10 +62,10 @@ def parse_query(text: str) -> tuple[str, str]:
     """
 
     raw = (text or "").strip()
-    found = _STORE_URL.search(raw)
+    found = parse_app_store_id(raw)
     if found:
-        return "", found.group(1)
-    if raw.isdigit():
+        return "", found
+    if raw.isascii() and raw.isdigit():
         return "", raw
     return raw.casefold(), ""
 
@@ -102,12 +98,6 @@ def highlight_html(name: str, match: Match | None, mark_color: str) -> str:
     return f'{head}<span style="background-color:{mark_color}">{hit}</span>{tail}'
 
 
-def default_selection(items: Iterable[RestoreItem]) -> set[str]:
-    """Removed-from-App-Store apps are why the user came; offloaded ones are opt-in."""
-
-    return {item.key for item in items if item.group == GROUP_REMOVED and item.selectable}
-
-
 class Selection:
     def __init__(
         self,
@@ -121,6 +111,7 @@ class Selection:
         self._data_revision = 0
         self._by_key: dict[str, RestoreItem] = {}
         self._selected: set[str] = set()
+        self._parked: set[str] = set()
         self.sort = SORT_SIZE
         self.rail = RAIL_ALL
         self.query = ""
@@ -140,22 +131,24 @@ class Selection:
     def set_items(self, items: Iterable[RestoreItem], *, selected: Iterable[str] | None = None) -> None:
         """New list; marks survive for keys that are still there."""
 
-        first = not self._items
         source = list(items)
         if source == self._source and selected is None:
             return
+        # A matching bundle key alone is insufficient if the store ID, IPA
+        # file or action changed while the picker was open.
+        before = {it.key: (it.action, it.store_id, it.bundle_id, it.ipa_path) for it in self._source}
+        unchanged = {it.key for it in source if before.get(it.key) == (it.action, it.store_id, it.bundle_id, it.ipa_path)}
+        self._selected.intersection_update(unchanged)
+        self._parked.intersection_update(unchanged)
         self._source = source
         self._data_revision += 1
         self._items = self._derive(self._source)
         self._by_key = {item.key: item for item in self._items}
         if selected is not None:
-            wanted = set(selected)
-        elif first:
-            wanted = default_selection(self._items)
-        else:
-            wanted = set(self._selected)
+            self._parked = set()
+        wanted = set(selected) if selected is not None else self._selected
         self._selected = {key for key in wanted if key in self._by_key and self._by_key[key].selectable}
-        if self.rail != RAIL_ALL and self.rail not in GROUP_ORDER:
+        if self.rail != RAIL_ALL and not any(item.group == self.rail for item in self._items):
             self.rail = RAIL_ALL
 
     def _derive(self, items: list[RestoreItem]) -> list[RestoreItem]:
@@ -185,7 +178,7 @@ class Selection:
             self._parked = {k for k in before if k in self._by_key and not self._by_key[k].selectable}
             wanted = before
         else:
-            wanted = before | getattr(self, "_parked", set())
+            wanted = before | self._parked
             self._parked = set()
         self._selected = {k for k in wanted if k in self._by_key and self._by_key[k].selectable}
         if self.rail != RAIL_ALL and not any(i.group == self.rail for i in self._items):
@@ -226,10 +219,20 @@ class Selection:
         ]
 
     def select_visible(self, on: bool = True) -> None:
-        """«Выбрать всё» / «Снять всё»: what the rail and search show now."""
+        """Apply a change only to the items currently shown in the list."""
 
         for item in self._visible_selectable():
             self.set_selected(item.key, on)
+
+    def clear_all(self) -> None:
+        """Clear all marks, including rows hidden by filters or offline mode."""
+        self._selected.clear()
+        self._parked = set()
+
+    def hidden_selected(self) -> int:
+        if not self.query.strip() and self.rail == RAIL_ALL:
+            return 0
+        return len(self._selected.difference(item.key for item in self._visible_items()))
 
     def toggle_group(self, group: str) -> None:
         """Header check box: mixed or off → all on; all on → all off (visible rows)."""

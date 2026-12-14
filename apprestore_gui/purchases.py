@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from apprestore_core.account_state import active_email, session_lock
 from apprestore_core.ipatool_api import (
     ErrorCode,
     IpatoolError,
@@ -36,7 +37,6 @@ from apprestore_core.ipatool_api import (
 from apprestore_core.purchases_cache import (
     CachedPurchase,
     PurchasesCache,
-    account_key,
     dedupe,
 )
 from apprestore_gui.errors import explain_ipatool_error
@@ -188,6 +188,7 @@ def _row(item: CachedPurchase) -> dict[str, object]:
 class _Run:
     generation: int
     account: str
+    epoch: bytes
     cancel: threading.Event = field(default_factory=threading.Event)
 
 
@@ -208,6 +209,7 @@ class PurchasesLoader:
         self.fetch_all = FETCH_ALL if fetch_all is None else fetch_all
         self._lock = threading.Lock()
         self._account = ""
+        self._epoch = b""
         self._generation = 0
         self._run: _Run | None = None
         self._thread: threading.Thread | None = None
@@ -241,6 +243,7 @@ class PurchasesLoader:
 
     # -- account lifecycle ------------------------------------------------
 
+    @session_lock()
     def set_account(self, email: str) -> bool:
         """Follow the open Apple ID. Another account → drop the old cache.
 
@@ -249,13 +252,17 @@ class PurchasesLoader:
 
         key = self._cache.account_key(email)
         with self._lock:
-            if key == self._account:
+            if key == self._account and self._epoch == self._cache.epoch():
                 return False
             previous = self._account
             self._stop_unlocked()
             self._account = key
         if previous or not key:
             self._cache.delete()
+        else:
+            self._cache.claim(email)
+        with self._lock:
+            self._epoch = self._cache.epoch()
         self._publish(PurchasesView())
         if key:
             self.show_cached()
@@ -267,8 +274,10 @@ class PurchasesLoader:
         with self._lock:
             self._stop_unlocked()
             self._account = ""
-        self._cache.delete()
-        self._publish(PurchasesView())
+        try:
+            self._cache.delete()
+        finally:
+            self._publish(PurchasesView())
 
     # -- loading ----------------------------------------------------------
 
@@ -300,7 +309,7 @@ class PurchasesLoader:
                 return False
             else:
                 self._generation += 1
-                run = _Run(self._generation, self._account)
+                run = _Run(self._generation, self._account, self._epoch)
                 self._run = run
         if run is None:
             self._on_change(view)
@@ -357,7 +366,15 @@ class PurchasesLoader:
         yield from pages
 
     def _load(self, run: _Run) -> None:
-        snapshot = self._cache.load(run.account)
+        try:
+            with session_lock():
+                if self._cache.epoch() != run.epoch:
+                    self._finish(run, PurchasesView(note="Сессия изменилась. Проверьте Apple ID."))
+                    return
+                snapshot = self._cache.load(run.account)
+        except OSError:
+            self._finish(run, PurchasesView(note="Не удалось открыть локальный список покупок."))
+            return
         cached = list(snapshot.items) if snapshot is not None else []
         cached_total = snapshot.total if snapshot is not None else None
         fresh: list[CachedPurchase] = []
@@ -379,9 +396,14 @@ class PurchasesLoader:
             run.generation,
         )
         finished = False
+        complete = True
         try:
             client = self._factory()
             for page in self._pages_secure(client, run.cancel):
+                if self._cache.epoch() != run.epoch:
+                    self._finish(run, PurchasesView(note="Сессия изменилась. Проверьте Apple ID."))
+                    return
+                complete = complete and getattr(page, "complete", True)
                 for purchase in page.items:
                     item = CachedPurchase.from_purchase(purchase)
                     if item.track_id in seen:
@@ -427,14 +449,15 @@ class PurchasesLoader:
             )
             return
 
-        if not finished:
+        if not finished or not complete:
             self._finish(
                 run,
                 PurchasesView(
                     rows=merged(),
                     total=total,
                     progress=progress_text(len(fresh), total),
-                    note=f"Остановлено: обновлено {progress_text(len(fresh), total)}.",
+                    note=(f"Остановлено: обновлено {progress_text(len(fresh), total)}." if not finished
+                          else "Apple вернула неполный список покупок. Сохранённый список не изменён."),
                     from_cache=bool(cached),
                 ),
             )
@@ -445,7 +468,9 @@ class PurchasesLoader:
             still_current = run.generation == self._generation and run.account == self._account
         if still_current:
             try:
-                self._cache.save(run.account, final, total=total, complete=True)
+                if not self._cache.save(run.account, final, total=total, complete=True, expected_epoch=run.epoch):
+                    self._finish(run, PurchasesView(note="Сессия изменилась. Проверьте Apple ID."))
+                    return
                 note = ""
             except OSError:
                 note = "Список обновлён, но сохранить его на диск не получилось."
@@ -533,6 +558,7 @@ def gui_runner(
     env_of: Callable[[], Mapping[str, str]],
     *,
     force_pty: bool = False,
+    expected_account: str = "",
     stdin_supported: Callable[[str], bool] = supports_passphrase_stdin,
 ) -> Callable[..., RunResult]:
     """``runner`` for ``IpatoolClient`` that keeps the product's rules.
@@ -562,6 +588,8 @@ def gui_runner(
         env: Mapping[str, str] | None = None,
         stdin: str | None = None,
     ) -> RunResult:
+        if expected_account and active_email().casefold() != expected_account.casefold():
+            raise RuntimeError("Сессия изменилась. Проверьте Apple ID.")
         args, from_argv = strip_passphrase_args(argv)
         if len(args) == 2 and args[1] == "--help":
             # ipatool_api's own capability probe: answer from the app-wide cache.

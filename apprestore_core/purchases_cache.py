@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # v1 may contain entries hidden by the user
 FILE_NAME = "purchases-cache.json"
 SALT_NAME = "salt"
 SALT_BYTES = 32
@@ -56,6 +56,8 @@ def cache_path(root: Path | None = None) -> Path:
 def _private_dir(folder: Path) -> None:
     """mkdir 0700; tighten an existing folder that is wider (POSIX)."""
 
+    if folder.is_symlink():
+        raise OSError("Нельзя использовать ссылку вместо приватного каталога")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "nt":
         return
@@ -97,10 +99,10 @@ def _write_private(path: Path, data: bytes, *, exclusive: bool = False) -> bool:
                 # No hard links (some Windows/network file systems).
                 if path.exists():
                     return False
-                os.replace(tmp, path)
+                tmp.replace(path)
                 tmp = None  # type: ignore[assignment]
         else:
-            os.replace(tmp, path)
+            tmp.replace(path)
             tmp = None  # type: ignore[assignment]
     finally:
         if tmp is not None:
@@ -248,7 +250,8 @@ class PurchasesCache:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             self.delete()
             return
-        if not isinstance(payload, dict) or payload.get("account") != key:
+        if (not isinstance(payload, dict) or payload.get("account") != key
+                or payload.get("version") != FORMAT_VERSION):
             self.delete()
 
     def load(self, account: str) -> CacheSnapshot | None:
@@ -267,6 +270,7 @@ class PurchasesCache:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None
         if not isinstance(payload, dict) or payload.get("version") != FORMAT_VERSION:
+            self.delete()
             return None
         owner = payload.get("account")
         if not isinstance(owner, str):
@@ -298,7 +302,8 @@ class PurchasesCache:
         *,
         total: int | None = None,
         complete: bool = True,
-    ) -> None:
+        expected_epoch: bytes | None = None,
+    ) -> bool:
         if not account:
             raise ValueError("account key is required")
         rows = [item.as_row() for item in dedupe(items)]
@@ -311,26 +316,38 @@ class PurchasesCache:
             "items": rows,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        _write_private(self.path, data)
+        from .account_state import session_lock
+
+        with session_lock():
+            if expected_epoch is not None and self.epoch() != expected_epoch:
+                return False
+            _write_private(self.path, data)
+            return True
+
+    def epoch(self) -> bytes:
+        """Revocations invalidate delayed writes, including from another GUI."""
+        try:
+            return self.path.with_name("generation").read_bytes()
+        except FileNotFoundError:
+            return b""
 
     def delete(self) -> None:
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # Could not remove (e.g. locked on Windows): at least empty it.
+        from .account_state import session_lock
+
+        with session_lock():
+            folder = self.path.parent
+            if not folder.exists():
+                return
+            _secure_dir(folder)
             try:
-                self.path.write_bytes(b"")
-            except OSError:
-                pass
-        folder = self.path.parent
-        if folder.is_dir():
-            for leftover in folder.glob(".purchases-*.tmp"):
+                _write_private(folder / "generation", secrets.token_bytes(32))
+            finally:
                 try:
-                    leftover.unlink()
+                    self.path.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    _write_private(self.path, b"")
+            for leftover in folder.glob(".purchases-*.tmp"):
+                leftover.unlink(missing_ok=True)
 
 
 def forget_purchases_cache(root: Path | None = None) -> None:

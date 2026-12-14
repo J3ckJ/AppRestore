@@ -1,7 +1,9 @@
 ﻿#requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "High")]
 param(
-    [switch]$PurgeUserData
+    [switch]$PurgeUserData,
+    [switch]$PurgeIpas,
+    [switch]$PurgeIpaToolData
 )
 
 Set-StrictMode -Version Latest
@@ -139,10 +141,110 @@ exit /b %ERRORLEVEL%
     }
 }
 
+# Never follow a redirected parent, including a junction above the target.
+function Assert-PlainParents {
+    param([string]$Path)
+    $Directory = [System.IO.DirectoryInfo]::new($Path)
+    while ($null -ne $Directory) {
+        if ($Directory.Exists -and ($Directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Отказ от удаления данных через ссылку или перенаправление."
+        }
+        $Directory = $Directory.Parent
+    }
+}
+
+function Remove-AppRestoreData {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "High")]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet("AppData", "Cache", "IpaLibrary", "SharedSession", "SharedRuntime", "SharedTransaction")]
+        [string]$Group
+    )
+
+    # Only fixed, profile-relative locations and known files. Preserve documents
+    # in the same folders, even when -Confirm:$false is explicitly requested.
+    $Rules = @{
+        AppData = @(
+            '^(device-accounts\.json|licenses_acquired\.jsonl(\.lock)?|session\.lock)$'
+            '^purchases/(purchases-cache\.json|salt)$'
+            '^keychains/(active\.txt|\.active-[a-z0-9_-]+)$'
+            '^keychains/([0-9a-f]{64}|[^/]*@[^/]*|\.[^/]+-session-[a-z0-9_-]+/(previous|new))/(account|cookies|cookies-v2|kbsync-v1|email\.txt)$'
+            '^(purchases/|keychains/)?\.purchases-[a-z0-9_-]+\.tmp$'
+        )
+        Cache = @(
+            '^(known-apps\.json|\.known-apps\.json\.lock|ipa-index\.sqlite3(-shm|-wal|-journal)?|update\.log|apply-update\.ps1)$'
+            '^(\.known-apps\.json\.[a-z0-9_]{8}\.tmp|artwork/\.art-[a-z0-9_]{8})$'
+            '^artwork/(index(-v2)?\.json|site-[^/]+\.img|round-[a-f0-9]{16}\.png|[a-f0-9]{16}-[^/]+\.(jpg|jpeg|png|webp))$'
+            '^staging/install-staging-[a-z0-9_-]+/verified\.ipa$'
+        )
+        IpaLibrary = @(
+            '^[^/]+\.ipa$'
+            '^\.apprestore-download-[a-z0-9_]{8}/attempt-[1-9][0-9]*-[a-f0-9]{32}/download\.ipa$'
+        )
+        SharedSession = @('^(\.ipatool-state-[0-9]+/)?(account|cookies|cookies-v2|kbsync-v1)$')
+        SharedTransaction = @('^(previous|new)/(account|cookies|cookies-v2|kbsync-v1)$')
+        SharedRuntime = @(
+            '^unicorn/[0-9.]+/[a-f0-9]{64}/libunicorn\.dll$'
+            '^sap/apple-assets-macos-[a-z0-9-]+/(AppleMediaServices|commerce|adid|CoreFP|CoreFP\.icxs|fairplayd|FairPlayIOKit)$'
+        )
+    }
+    $Descriptions = @{
+        AppData = "удалить сохранённые сеансы AppRestore, историю покупок, связи устройств и журнал лицензий"
+        Cache = "удалить кэш и служебные данные AppRestore"
+        IpaLibrary = "безвозвратно удалить личные файлы IPA из штатной библиотеки"
+        SharedSession = "удалить общий локальный сеанс ipatool, включая данные других клиентов"
+        SharedTransaction = "удалить временные копии общего сеанса ipatool после прерывания смены аккаунта"
+        SharedRuntime = "удалить общий кэш компонентов ipatool"
+    }
+    Assert-PlainParents -Path $Path
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-PlainDirectoryTree -Path $Path
+    $Root = (Get-Item -LiteralPath $Path -Force).FullName
+    $Pattern = $Rules[$Group] -join '|'
+    $Items = @(Get-ChildItem -LiteralPath $Root -Force -Recurse)
+    $Files = @($Items | Where-Object {
+        -not $_.PSIsContainer -and
+        ($_.FullName.Substring($Root.Length + 1).Replace("\", "/") -match $Pattern)
+    })
+    $ProfileFolders = @()
+    if ($Group -eq "AppData") {
+        # Older profiles used the Apple ID as a folder name. Remove only empty
+        # matching folders, never the whole tree containing unrelated files.
+        $ProfileFolders = @($Items | Where-Object {
+            $_.PSIsContainer -and
+            ($_.FullName.Substring($Root.Length + 1).Replace("\", "/") -match '^keychains/([0-9a-f]{64}|[^/]*@[^/]*|\.[^/]+-session-[a-z0-9_-]+(/(previous|new))?)$')
+        } | Sort-Object -Property FullName -Descending)
+    }
+    $Target = "$Root ($($Files.Count) файлов)"
+    if (($Files.Count -or $ProfileFolders.Count) -and $PSCmdlet.ShouldProcess($Target, $Descriptions[$Group])) {
+        Assert-PlainParents -Path $Root
+        Assert-PlainDirectoryTree -Path $Root
+        foreach ($File in $Files) {
+            Remove-Item -LiteralPath $File.FullName -Force -Confirm:$false
+            if (Test-Path -LiteralPath $File.FullName) { throw "Не удалось полностью очистить $Root" }
+        }
+        foreach ($Folder in $ProfileFolders) {
+            if (-not (Get-ChildItem -LiteralPath $Folder.FullName -Force)) {
+                [System.IO.Directory]::Delete($Folder.FullName, $false)
+            }
+        }
+    }
+    if (-not $WhatIfPreference -and (Get-ChildItem -LiteralPath $Root -Force -Recurse -File | Select-Object -First 1)) {
+        Write-Warning "В $Root остались файлы. Проверьте их вручную."
+    }
+}
+
+# End of data cleanup functions.
+Assert-PlainParents -Path $InstallRoot
 $BinTarget = Join-Path $InstallRoot "bin"
 $ProgramExists = Test-Path -LiteralPath $InstallRoot
 if ($ProgramExists) {
     Assert-ManagedAppRestoreInstall -Path $InstallRoot
+    if (Get-ChildItem -LiteralPath $InstallRoot -Filter "*.ipa" -File -Force -Recurse | Select-Object -First 1) {
+        throw "В каталоге программы найдены IPA. Перенесите файлы в безопасную папку перед удалением."
+    }
 }
 $RemoveProgram = $false
 $UpdatePath = $false
@@ -159,16 +261,30 @@ else {
     )
 }
 
-if ($PurgeUserData) {
-    $IpaTool = Join-Path $BinTarget "ipatool.exe"
-    if (Test-Path -LiteralPath $IpaTool -PathType Leaf) {
-        if ($PSCmdlet.ShouldProcess(
-            "учётные данные ipatool",
-            "отозвать локальную авторизацию Apple ID"
-        )) {
-            & $IpaTool auth revoke
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "ipatool не подтвердил отзыв авторизации; проверьте его хранилище вручную."
+if ($PurgeUserData -or $PurgeIpas -or $PurgeIpaToolData) {
+    $KnownProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ([string]::IsNullOrWhiteSpace($KnownProfile)) { throw "Не удалось определить профиль пользователя." }
+    if (-not $WhatIfPreference -and (Get-Process -Name AppRestore, ipatool -ErrorAction SilentlyContinue)) {
+        throw "Перед очисткой завершите все операции и закройте AppRestore и ipatool."
+    }
+    Write-Warning "Сторонние папки из настроек APPRESTORE_* и XDG_* автоматически не очищаются."
+    if ($PurgeUserData) {
+        Remove-AppRestoreData -Path (Join-Path $KnownProfile ".apprestore") -Group AppData
+        Remove-AppRestoreData -Path (Join-Path $KnownLocalAppData "AppRestore") -Group Cache
+    }
+    if ($PurgeIpas) {
+        Remove-AppRestoreData -Path (Join-Path $KnownProfile "AppRestore\ipas") -Group IpaLibrary
+    }
+    if ($PurgeIpaToolData) {
+        Write-Warning "Очистка ipatool затронет и другие программы. Она не отзывает сеанс на серверах Apple."
+        Remove-AppRestoreData -Path (Join-Path $KnownProfile ".ipatool") -Group SharedSession
+        Remove-AppRestoreData -Path (Join-Path $KnownLocalAppData "ipatool") -Group SharedRuntime
+        # Interrupted switches leave a sibling of .ipatool in the user profile.
+        Assert-PlainParents -Path $KnownProfile
+        $Transactions = Get-ChildItem -LiteralPath $KnownProfile -Directory -Force -Filter '..ipatool-session-*'
+        foreach ($Transaction in $Transactions) {
+            if ($Transaction.Name -match '^\.\.ipatool-session-[a-z0-9_]{8}$') {
+                Remove-AppRestoreData -Path $Transaction.FullName -Group SharedTransaction
             }
         }
     }
@@ -210,32 +326,12 @@ else {
     Write-Host "AppRestore не установлен в $InstallRoot."
 }
 
-if ($PurgeUserData) {
-    $DefaultIpaLibrary = [System.IO.Path]::GetFullPath(
-        (Join-Path $HOME "AppRestore\ipas")
-    )
-    $DefaultCache = [System.IO.Path]::GetFullPath(
-        (Join-Path $KnownLocalAppData "AppRestore")
-    )
-    # ipatool 2.4+ кэширует здесь SAP-рантайм авторизации (Unicorn).
-    $IpaToolCache = [System.IO.Path]::GetFullPath(
-        (Join-Path $KnownLocalAppData "ipatool")
-    )
-    foreach ($UserDataTarget in @($DefaultIpaLibrary, $DefaultCache, $IpaToolCache)) {
-        Assert-PlainDirectoryTree -Path $UserDataTarget
-        if (
-            (Test-Path -LiteralPath $UserDataTarget) -and
-            $PSCmdlet.ShouldProcess(
-                $UserDataTarget,
-                "безвозвратно удалить пользовательские данные AppRestore"
-            )
-        ) {
-            Remove-Item -LiteralPath $UserDataTarget -Recurse -Force
-        }
-    }
-    Write-Warning "Каталоги из APPRESTORE_IPA_DIR/APPRESTORE_CACHE_DIR автоматически не удаляются."
+if (-not $PurgeUserData) {
+    Write-Host "Кэш и сохранённые сеансы AppRestore оставлены. Для их удаления используйте -PurgeUserData."
 }
-else {
-    Write-Host "IPA, кэш AppRestore, SAP-рантайм и авторизация ipatool сохранены."
-    Write-Host "Для их явного удаления используйте -PurgeUserData."
+if (-not $PurgeIpas) {
+    Write-Host "Личные IPA оставлены. Для их удаления используйте -PurgeIpas."
+}
+if (-not $PurgeIpaToolData) {
+    Write-Host "Общий локальный сеанс и кэш ipatool оставлены. Для их удаления используйте -PurgeIpaToolData."
 }

@@ -12,6 +12,7 @@ def make_ipa(
     name: str = "Alpha",
     version: str = "1.0",
     binary: bool = False,
+    store_id: str | int | None = None,
     app_directory: str = "Alpha.app",
     missing_plist: bool = False,
     malformed_plist: bool = False,
@@ -37,6 +38,10 @@ def make_ipa(
         archive.writestr("Payload/.keep", b"")
         if not missing_plist:
             archive.writestr(main_name, raw)
+        if store_id is not None:
+            archive.writestr("iTunesMetadata.plist", plistlib.dumps({
+                "itemId": store_id, "softwareVersionBundleId": bundle_id,
+            }, fmt=plist_format))
         if duplicate_plist:
             archive.writestr(main_name, raw)
         if second_root_app:

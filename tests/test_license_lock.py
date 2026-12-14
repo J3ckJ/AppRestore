@@ -18,6 +18,7 @@ from apprestore_core import tools as tools_module
 from apprestore_core.command import CommandError
 from apprestore_core.license_gate import run_with_free_license
 from apprestore_core.license_journal import PurchaseRefused, acquire_and_record
+from apprestore_core.service import DownloadLicenseMissing
 from apprestore_core.tools import AppRestoreTools, ToolUnavailable
 
 STORE = "1234567890"
@@ -38,6 +39,12 @@ class _QuickTools:
     def __init__(self) -> None:
         self.licensed = False
 
+    def ipatool_auth_info(self):
+        return {"email": "test@example.invalid", "countryCode": "us"}
+
+    def license_preflight(self):
+        return None
+
     def account_country(self) -> str:
         return "us"
 
@@ -53,7 +60,7 @@ def _attempt_for(tools) -> callable:
     def attempt() -> str:
         if getattr(tools, "licensed", False):
             return "installed"
-        raise RuntimeError(MISSING)
+        raise DownloadLicenseMissing("license is required")
 
     return attempt
 
@@ -74,12 +81,12 @@ def test_hung_purchase_is_killed_journaled_uncertain_and_frees_the_lock(
     monkeypatch.setattr(tools_module, "resolve_tool", lambda name: str(script))
     tools = AppRestoreTools()
     monkeypatch.setattr(tools, "_ipatool_env", lambda: {})
-    monkeypatch.setattr(tools, "account_country", lambda: "us")
+    monkeypatch.setattr(tools, "ipatool_auth_info", lambda: {"email": "test@example.invalid", "countryCode": "us"})
     journal = tmp_path / "licenses_acquired.jsonl"
 
     started = time.monotonic()
     with pytest.raises(CommandError, match="timed out"):
-        run_with_free_license(STORE, _attempt_for(tools), tools=tools, lookup=_lookup, journal=journal)
+        run_with_free_license(STORE, _attempt_for(tools), tools=tools, acquire=True, lookup=_lookup, journal=journal)
     assert time.monotonic() - started < 20
     [entry] = _entries(journal)
     assert entry["status"] == "purchase_uncertain" and entry["track_id"] == STORE
@@ -92,7 +99,7 @@ def test_hung_purchase_is_killed_journaled_uncertain_and_frees_the_lock(
     done: list[str] = []
     worker = threading.Thread(
         target=lambda: done.append(
-            run_with_free_license("222", _attempt_for(quick), tools=quick, lookup=_lookup, journal=journal)
+            run_with_free_license("222", _attempt_for(quick), tools=quick, acquire=True, lookup=_lookup, journal=journal)
         ),
         daemon=True,
     )
@@ -136,7 +143,7 @@ def test_gate_turns_apple_refusal_into_the_signal_and_reraises_the_original(tmp_
 
     tools, journal = Refusing(), tmp_path / "j.jsonl"
     with pytest.raises(ToolUnavailable, match="paid app"):
-        run_with_free_license(STORE, _attempt_for(tools), tools=tools, lookup=_lookup, journal=journal)
+        run_with_free_license(STORE, _attempt_for(tools), tools=tools, acquire=True, lookup=_lookup, journal=journal)
     assert _entries(journal) == []
 
 
@@ -164,7 +171,7 @@ def _worker(journal: str, purchases: str, store_id: str, barrier) -> None:  # no
     tools = Tools()
     barrier.wait(30)
     try:
-        run_with_free_license(store_id, _attempt_for(tools), tools=tools, lookup=_lookup, journal=Path(journal))
+        run_with_free_license(store_id, _attempt_for(tools), tools=tools, acquire=True, lookup=_lookup, journal=Path(journal))
     except Exception:  # noqa: BLE001 - LicenseDenied over the limit is expected
         pass
 
@@ -204,3 +211,32 @@ def test_update_status_waits_for_the_same_journal_lock(tmp_path: Path) -> None:
         assert not finished.wait(0.3)  # blocked on <journal>.lock
     assert finished.wait(5)
     assert [e["status"] for e in _entries(journal)] == ["acquired", "acquired_download_failed"]
+
+
+def _exit_during_purchase(journal: Path) -> None:
+    """Exit the mock child without running Python cleanup or context managers."""
+    acquire_and_record(STORE, 0, lambda: os._exit(23), journal_path=journal)
+
+
+def test_abrupt_process_exit_reserves_the_last_daily_slot_once(tmp_path: Path) -> None:
+    journal = tmp_path / "licenses.jsonl"
+    pending = journal.with_name(journal.name + ".pending")
+    for index in range(4):
+        license_guard.record_acquire(str(100 + index), journal_path=journal)
+    child = multiprocessing.get_context("spawn").Process(target=_exit_during_purchase, args=(journal,))
+    child.start()
+    child.join(30)
+    if child.is_alive():
+        child.terminate()
+        child.join(5)
+        pytest.fail("child did not reach the mock purchase")
+    assert child.exitcode == 23 and pending.exists()
+    if os.name == "posix":
+        assert pending.stat().st_mode & 0o777 == 0o600
+        assert journal.stat().st_mode & 0o777 == 0o600
+    verdict, entry = acquire_and_record(
+        "111", 0, lambda: pytest.fail("last slot already reserved"), journal_path=journal,
+    )
+    assert not verdict.allowed and entry is None
+    assert not pending.exists() and license_guard.read_counts(journal) == (5, 5)
+    assert [row["status"] for row in _entries(journal)] == ["acquired"] * 4 + ["purchase_uncertain"]

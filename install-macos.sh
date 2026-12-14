@@ -12,8 +12,8 @@ PYTHON_BUILD="20260804"
 PYTHON_MACOS_X64_SHA256="23c1069b954060a875cce80a2d98afe9ca20b8e5244cf8df6c9475497d78bc4c"
 PYTHON_MACOS_ARM64_SHA256="b00971ee829e39965e2bda5585666dfdcc74bd1bd97f4b75071b3b05cecf52fd"
 IPATOOL_VERSION="2.8.1"
-IPATOOL_MACOS_AMD64_SHA256="3506c9b524f4263f12cdbebfd05652390cab9f1ec6490ff31c7b2e8121fba7b8"
-IPATOOL_MACOS_ARM64_SHA256="cdfb5ee00fe26928783df2fcfc1480b604d4d261b08c0a6e04699da76dea9e92"
+IPATOOL_MACOS_AMD64_SHA256="@@SHA256-macos-amd64@@"
+IPATOOL_MACOS_ARM64_SHA256="@@SHA256-macos-arm64@@"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/AppRestore"
 VENV_DIR="$APP_SUPPORT_DIR/venv"
@@ -195,7 +195,7 @@ prepare_install_directories() {
 }
 
 python_is_supported() {
-  "$1" -c 'import sys; raise SystemExit(not ((3, 10) <= sys.version_info[:2] < (3, 14)))' \
+  "$1" -c 'import sys; raise SystemExit(not ((3, 11) <= sys.version_info[:2] < (3, 14)))' \
     >/dev/null 2>&1
 }
 
@@ -301,7 +301,7 @@ install_pinned_python() {
     -x "$destination/bin/python3.12" ]] || die \
     "архив Python не создал ожидаемый интерпретатор"
   python_is_supported "$destination/bin/python3.12" || die \
-    "проверенный runtime не соответствует Python 3.10–3.13"
+    "проверенный runtime не соответствует Python 3.11–3.13"
   rm -f -- "$PYTHON_ARCHIVE"
   PYTHON_ARCHIVE=""
 }
@@ -339,8 +339,9 @@ install_pinned_ipatool() {
     *) die "неподдерживаемая архитектура macOS для ipatool: $machine" ;;
   esac
 
+  [[ "$expected_sha" =~ ^[a-f0-9]{64}$ ]] || die "Нужен исходный архив выпуска с SHA-256 ipatool. Для разработки см. docs/RUN-FROM-SOURCE.md."
   archive_name="ipatool-$IPATOOL_VERSION-macos-$asset_arch.tar.gz"
-  archive_url="https://github.com/J3ckJ/AppRestore/releases/download/ipatool-2.8.1-apprestore/$archive_name"
+  archive_url="https://github.com/J3ckJ/AppRestore/releases/download/v$APPRESTORE_VERSION/$archive_name"
   IPATOOL_ARCHIVE="$(mktemp "$APP_SUPPORT_DIR/.ipatool-download.XXXXXXXX")"
 
   note "Скачивание проверенного ipatool $IPATOOL_VERSION ($machine)…"

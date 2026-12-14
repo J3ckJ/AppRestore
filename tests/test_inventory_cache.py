@@ -107,7 +107,7 @@ def test_install_verifies_live_state_and_invalidates_inventory(tmp_path):
         inventories.append(udid)
         return {"revision": len(inventories)}
 
-    def snapshot(udid, bundle):
+    def snapshot(udid, bundle, *, build_number_only=False):
         snapshots.append((udid, bundle))
         return (DeviceAppState.INSTALLED, "1.0")
 

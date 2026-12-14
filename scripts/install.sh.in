@@ -85,7 +85,7 @@ validate_archive_entries() {
   local entry entry_count=0 installer_count=0 duplicate stats stats_count
   local total_bytes max_entry_bytes
 
-  max_entry_bytes=8388608
+  max_entry_bytes=16777216
   total_bytes=67108864
 
   unzip -tqq "$archive" || die "ZIP-архив повреждён"

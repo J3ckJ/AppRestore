@@ -152,7 +152,9 @@ class MissingServiceTests(unittest.TestCase):
         service = AppRestoreService.__new__(AppRestoreService)
         service.tools = mock.Mock()
         service.tools.ipatool_authenticated.return_value = True
-        service.download = mock.Mock(return_value=Path("x.ipa"))  # type: ignore[method-assign]
+        service._download_record = mock.Mock()
+        service._download_record.return_value.store_id = "99999999"
+        service._download_record.return_value.path = Path("x.ipa")  # type: ignore[method-assign]
         metadata = mock.Mock()
         metadata.bundle_id = "com.example.x"
         metadata.name = "App"
@@ -179,10 +181,10 @@ class MissingServiceTests(unittest.TestCase):
 
         self.assertIn("installed", status)
         service.tools.device_request_redownload.assert_not_called()
-        service.download.assert_called_once_with(
+        service._download_record.assert_called_once_with(
             "com.example.x",
             "99999999",
-            lookup_store_id=False,
+            lookup_store_id=False, acquire_license=False,
         )
 
 

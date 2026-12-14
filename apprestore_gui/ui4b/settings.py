@@ -5,18 +5,18 @@ from __future__ import annotations
 
 from typing import Any
 
-#: QSettings("AppRestore", "AppRestore") key; default on (LEGAL §1.12 п.2).
-ARCHIVE_KEY = "search/archive"
-ARCHIVE_DEFAULT = True
+# Older releases defaulted to True, so require a fresh explicit choice.
+ARCHIVE_KEY = "search/archiveOptIn"
+ARCHIVE_DEFAULT = False
 
 TITLE = "Настройки"
 CLOSE = "Закрыть"
 SEARCH_TITLE = "Поиск"
 ARCHIVE_SWITCH = "Искать в архиве"
-#: Лена, LEGAL.md §1.12 п.2 — дословно (подпись переключателя и сноска «Найти»).
 ARCHIVE_NOTE = (
-    "Поиск удалённых приложений идёт через публичный архив Internet Archive (web.archive.org). "
-    "Туда отправляется только текст запроса, ваш Apple ID — нет."
+    "Если поиск ничего не найдёт, AppRestore передаст варианты названия и коды витрин RU и US "
+    "публичному сервису Internet Archive (web.archive.org). Сервис увидит ваш IP-адрес. "
+    "Включение разрешает поиск и для текущего запроса. Не вводите личные данные."
 )
 UPDATES_TITLE = "Обновления"
 CHECK_UPDATES = "Проверить обновления"

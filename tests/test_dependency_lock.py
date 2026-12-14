@@ -18,10 +18,7 @@ HEXDUMP_SOURCE_SHA256 = (
     "d781a43b0c16ace3f9366aade73e8ad3"
     "a7bd5137d58f0b45ab2d3f54876f20db"
 )
-HEXDUMP_WHEEL_SHA256 = (
-    "2041be582c1021ec900d7496e204553b1"
-    "f7bd0c650b6d0f294a6d413125d8acb"
-)
+HEXDUMP_WHEEL_SHA256 = "bd2258ae4951afb74270d752ff0dbcc69e7c64ad5a6615907eadb4cd74ed54f7"
 
 
 def _logical_requirements(path: Path) -> list[str]:
@@ -57,7 +54,7 @@ def _assert_fully_hashed_lock(path: Path, *, minimum_packages: int) -> None:
 
 def test_project_python_range_matches_supported_runtime() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'requires-python = ">=3.10,<3.14"' in pyproject
+    assert 'requires-python = ">=3.11,<3.14"' in pyproject
     assert '"pymobiledevice3==10.1.0"' in pyproject
 
 
@@ -74,10 +71,10 @@ def test_dependency_locks_are_exact_and_hash_complete() -> None:
     assert "pymobiledevice3==10.1.0" in runtime
     assert f"--hash=sha256:{HEXDUMP_WHEEL_SHA256}" in runtime
     assert "d781a43b0c16ace3f9366aade73e8ad3" not in runtime
-    assert "setuptools==82.0.1" in build
+    assert "setuptools==84.2.1" in build
     assert "wheel==0.46.3" in build
     assert "pytest==9.0.3" in tests
-    assert "setuptools==83.0.0" in wheel_build
+    assert "setuptools==84.2.1" in wheel_build
     assert "wheel==0.46.3" in wheel_build
 
 
@@ -121,9 +118,9 @@ def test_lock_regeneration_and_vendored_wheel_are_documented() -> None:
     recipe = (ROOT / "scripts" / "rebuild-vendored-wheel.py").read_text(
         encoding="utf-8"
     )
-    assert "uv 0.12.1 pip compile" in runtime.splitlines()[1]
-    assert "--exclude-newer 2026-08-05T00:00:00Z" in runtime.splitlines()[1]
-    assert "setuptools 83.0.0" in readme
+    assert "uv 0.13.9 pip compile" in runtime.splitlines()[1]
+    assert "--exclude-newer 2026-12-14T00:00:00Z" in runtime.splitlines()[1]
+    assert "setuptools 84.2.1" in readme
     assert "reproducible byte-for-byte" in readme
     assert 'SOURCE_DATE_EPOCH = "1453484416"' in recipe
     assert "zipfile.ZIP_STORED" in recipe

@@ -73,6 +73,7 @@ class Find4b(QObject):
         self._timeout_ms = int(timeout_s * 1000)
         self.state = FindState(min_confidence=min_confidence(self._module))
         self._open = False
+        self._account = self._signed_in_account()
         self._gen = 0
         self._storeDone.connect(self._on_store)
         self._storeRowsReady.connect(self._on_store_rows)
@@ -108,7 +109,18 @@ class Find4b(QObject):
     def banner(self) -> dict[str, str]:
         return banner_view(online=bool(self.source.online), signed_in=self.signed_in())
 
+    def _signed_in_account(self) -> str:
+        if not bool(getattr(self.source, "signed_in", False)):
+            return ""
+        return str(getattr(self.source, "account_email", "") or "").strip().casefold()
+
     def _on_source_changed(self) -> None:
+        previous, self._account = self._account, self._signed_in_account()
+        if previous and self._account != previous:
+            # Drop prior purchases, bundle IDs and in-flight replies, including
+            # when a different Apple ID becomes active without a sign-out.
+            self.state = FindState(min_confidence=self.state.min_confidence)
+            self.close()
         self.bannerChanged.emit()
         offline = not self.source.online
         if self._open and self._was_offline is not None and offline != self._was_offline:
@@ -147,7 +159,13 @@ class Find4b(QObject):
         st.archive_available = self._has_delisted
         st.component_missing = bool(self._component_missing())
         st.rejected = set(self._rejected())
-        st.owned = self.source.owned_store_ids()
+        st.owned = self.source.owned_store_ids() if self.signed_in() else None
+        if ("@" in query or "://" in query) and st.words:
+            # Never forward an unrelated URL (including its query parameters)
+            # or pasted email to public search or to the archive.
+            st.invalid_query = st.store_done = st.offers_done = True
+            self.changed.emit()
+            return
         if not query.strip():
             # «Часто ищут»: the vetted list; the usual status button needs the owned
             # set, region_probe and the public lookup — read in the background
@@ -176,7 +194,7 @@ class Find4b(QObject):
                 st.offers_done = True
             return
         st.builtin = [h for h in self._delisted(query, False)[0] if h.origin != "wayback"]  # instant
-        purchases = self.source.purchase_rows()
+        purchases = self.source.purchase_rows() if self.signed_in() else []
         # Cached purchases are available immediately, even on a slow connection.
         st.store = search_store(query, purchases, itunes_search=lambda *a, **k: [],
                                 itunes_lookup=lambda *a, **k: None)

@@ -683,295 +683,70 @@ def test_region_flag_must_be_strictly_true(tmp_path, truthy):
     assert not v.allowed and "цена не подтверждена" in v.reason
 
 
-def test_region_flag_on_unknown_price_allowed(tmp_path):
-    v = lg.check_can_acquire("555000111", None, journal_path=tmp_path / "j.jsonl",
-                             region_unavailable=True, now=_now)
-    assert v.allowed and v.reason == "ok" and v.region_exception is True
 
-
-@pytest.mark.parametrize("price", [0.99, 1, "149", 379.0])
-def test_region_flag_on_known_paid_price_refused(tmp_path, price):
+@pytest.mark.parametrize("price", [None, -1, 0, "0", float("nan"), True, 1.99])
+def test_unavailable_listing_cannot_give_a_new_license(tmp_path, price):
     path = tmp_path / "j.jsonl"
     v = lg.check_can_acquire("555000111", price, journal_path=path,
                              region_unavailable=True, now=_now)
-    assert not v.allowed and "платное" in v.reason and v.region_exception is False
-    res, calls, sess = _region(path, price=price)
-    assert not res.allowed and "платное" in res.reason and calls == []
-    assert len(sess) == 0  # попытки не было — сессия не тратится
+    assert not v.allowed
+    result, calls, _ = _region(path, price=price)
+    assert not result.allowed and not result.recorded
+    assert not calls and not path.exists()
 
 
-@pytest.mark.parametrize("price", ["abc", float("nan"), float("inf"), True])
-def test_region_garbage_price_does_not_open_exception(tmp_path, price):
-    path = tmp_path / "j.jsonl"
-    res, calls, _ = _region(path, price=price)
-    assert not res.allowed and calls == []
-    assert "цена не подтверждена" in res.reason
+@pytest.mark.parametrize("price", [None, -1, "0", "0.0", False, True, float("nan"), float("inf"), 0.99])
+def test_only_numeric_zero_can_be_acquired(tmp_path, price):
+    result, calls, _ = _region(tmp_path / "j", flag=False, price=price)
+    assert not result.allowed and not result.recorded and not calls
 
 
-def test_nan_price_no_longer_passes_as_free(tmp_path):
-    v = lg.check_can_acquire("123", float("nan"), journal_path=tmp_path / "j.jsonl", now=_now)
-    assert not v.allowed and "цена не подтверждена" in v.reason
+@pytest.mark.parametrize("broken", ['{"status":', 'not-json\n', '{}', '{}\n', '[1]\n', '{"track_id":"1","status":"damaged"}\n'])
+def test_damaged_journal_fails_closed_before_purchase(tmp_path, broken):
+    path = tmp_path / "j"
+    path.write_text(broken, encoding="utf-8")
+    with pytest.raises(OSError, match="повреждён"):
+        lg.acquire_and_record("123", 0, journal_path=path, purchase=lambda: pytest.fail("must not run"))
+    assert path.read_text() == broken
 
 
-def test_region_known_zero_price_is_normal_path_without_price_source(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res, calls, sess = _region(path, price=0)
-    assert res.recorded and res.status == "acquired" and calls == [1]
-    assert "price_source" not in res.entry and res.entry["price"] == 0.0
-    assert len(sess) == 0  # обычный путь сессию §1.14 не трогает
+def test_interrupted_acquisition_is_recovered_once(tmp_path):
+    path = tmp_path / "j"
+    def interrupted():
+        assert (tmp_path / "j.pending").is_file()
+        raise SystemExit()
+    with pytest.raises(SystemExit):
+        lg.acquire_and_record("123", 0, journal_path=path, purchase=interrupted)
+    assert lg.read_counts(path) == (1, 1)
+    assert _lines(path)[0]["status"] == "purchase_uncertain"
+    assert not (tmp_path / "j.pending").exists()
+    assert lg.read_counts(path) == (1, 1)
 
 
-def test_region_granted_records_acquired_with_price_source(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res, calls, sess = _region(path, "acquired")
-    assert res.allowed and res.recorded and res.status == "acquired" and calls == [1]
-    assert res.entry["price_source"] == "apple_fixed_0" == lg.PRICE_SOURCE_APPLE_FIXED_0
-    assert res.entry["price"] is None
-    assert res.used_today == 1 and res.used_total == 1
-    [line] = _lines(path)
-    assert line["status"] == "acquired" and line["price_source"] == "apple_fixed_0"
-    assert line["track_id"] == "555000111" and line["price"] is None
-    assert lg.read_counts(path, now=_now) == (1, 1)
-    assert sess.attempted("555000111")
+def test_pending_record_does_not_duplicate_an_already_synced_result(tmp_path):
+    path = tmp_path / "j"
+    backup = tmp_path / "j.pending"
+    def acquired():
+        nonlocal pending
+        pending = backup.read_bytes()
+        return "acquired"
+    pending = b""
+    lg.acquire_and_record("123", 0, journal_path=path, purchase=acquired)
+    backup.write_bytes(pending)
+    assert lg.read_counts(path) == (1, 1)
+    assert len(_lines(path)) == 1 and _lines(path)[0]["status"] == "acquired"
 
 
-@pytest.mark.parametrize("outcome", [True, "ok", "success", "ACQUIRED"])
-def test_region_success_variants(tmp_path, outcome):
-    res, _, _ = _region(tmp_path / "j.jsonl", outcome)
-    assert res.recorded and res.status == "acquired"
-
-
-@pytest.mark.parametrize("outcome", [False, "refused", "failed", "apple_refused", "Rejected"])
-def test_region_explicit_refusal_not_recorded_not_counted(tmp_path, outcome):
-    path = tmp_path / "j.jsonl"
-    res, calls, sess = _region(path, outcome)
-    assert res.allowed and not res.recorded and res.status is None and calls == [1]
-    assert res.code == lg.APPLE_REFUSED and res.entry is None
-    assert _lines(path) == []
-    assert lg.read_counts(path, now=_now) == (0, 0)
-    # повтора нет: вторая попытка в той же сессии отклоняется без purchase()
-    res2, calls2, _ = _region(path, "acquired", session=sess)
-    assert not res2.allowed and res2.code == lg.REGION_ALREADY_ATTEMPTED and calls2 == []
-    assert _lines(path) == []
-
-
-@pytest.mark.parametrize("outcome", [None, "purchase_uncertain", "uncertain", "timeout", "", "weird"])
-def test_region_unclear_records_uncertain_and_counts(tmp_path, outcome):
-    path = tmp_path / "j.jsonl"
-    res, _, _ = _region(path, outcome)
-    assert res.recorded and res.status == "purchase_uncertain"
-    assert res.entry["price_source"] == "apple_fixed_0"
-    assert lg.read_counts(path, now=_now) == (1, 1)
-
-
-def test_region_exception_in_purchase_records_uncertain_and_reraises(tmp_path):
-    path = tmp_path / "j.jsonl"
-    sess = lg.RegionAttemptSession()
-    with pytest.raises(TimeoutError):
-        _region(path, TimeoutError("ipatool timeout"), session=sess)
-    [line] = _lines(path)
-    assert line["status"] == "purchase_uncertain" and line["price_source"] == "apple_fixed_0"
-    assert lg.read_counts(path, now=_now) == (1, 1)
-    assert sess.attempted("555000111")
-
-
-def test_region_uncertain_can_be_amended_like_any_entry(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res, _, _ = _region(path, None)
-    lg.record_amend(res.entry["id"], "refused", "история покупок: нет", journal_path=path, now=_now)
-    assert lg.read_counts(path, now=_now) == (0, 0)
-
-
-def test_region_one_attempt_per_app_per_session(tmp_path):
-    path = tmp_path / "j.jsonl"
-    sess = lg.RegionAttemptSession()
-    first, _, _ = _region(path, "acquired", session=sess)
-    assert first.recorded
-    again, calls, _ = _region(path, "acquired", session=sess)
-    assert not again.allowed and again.code == lg.REGION_ALREADY_ATTEMPTED and calls == []
-    v = lg.check_can_acquire("555000111", None, journal_path=path, region_unavailable=True,
-                             region_session=sess, now=_now)
-    assert not v.allowed and v.code == lg.REGION_ALREADY_ATTEMPTED
-    # другое приложение в той же сессии — можно
-    other = lg.acquire_and_record("555000222", None, purchase=lambda: "acquired",
-                                  preflight=_ok_preflight,
-                                  journal_path=path, region_unavailable=True,
-                                  region_session=sess, now=_now)
-    assert other.recorded
-    # новая сессия (после «Выйти») — снова можно
-    sess.reset()
-    third, calls3, _ = _region(path, "acquired", session=sess)
-    assert third.recorded and calls3 == [1]
-    assert lg.read_counts(path, now=_now) == (3, 3)
-
-
-def test_region_session_not_marked_when_checks_refuse(tmp_path):
-    path = tmp_path / "j.jsonl"
-    _seed(path, [{"time": (FIXED - dt.timedelta(hours=1)).isoformat(), "track_id": str(i)}
-                 for i in range(5)])
-    sess = lg.RegionAttemptSession()
-    res, calls, _ = _region(path, session=sess)
-    assert not res.allowed and "сутки" in res.reason and calls == []
-    assert not sess.attempted("555000111")
-
-
-def test_region_requires_session_object(tmp_path):
-    path = tmp_path / "j.jsonl"
-    called = []
-    res = lg.acquire_and_record("555000111", None, purchase=lambda: called.append(1),
-                                preflight=lambda: called.append("pf"),
-                                journal_path=path, region_unavailable=True, now=_now)
-    assert not res.allowed and res.code == lg.REGION_SESSION_REQUIRED and called == []
-    assert not path.exists()
-
-
-def test_region_daily_limit_enforced(tmp_path):
-    path = tmp_path / "j.jsonl"
-    _seed(path, [{"time": (FIXED - dt.timedelta(hours=2)).isoformat(), "track_id": str(i)}
-                 for i in range(5)])
-    res, calls, _ = _region(path)
-    assert not res.allowed and "сутки" in res.reason and calls == []
-    assert len(_lines(path)) == 5
-
-
-def test_region_total_limit_enforced(tmp_path):
-    path = tmp_path / "j.jsonl"
-    _seed(path, [{"time": (FIXED - dt.timedelta(days=3 + i)).isoformat(), "track_id": str(i)}
-                 for i in range(15)])
-    res, calls, _ = _region(path)
-    assert not res.allowed and "всего" in res.reason and calls == []
-
-
-def test_region_entries_count_toward_limit_for_normal_path(tmp_path):
-    path = tmp_path / "j.jsonl"
-    sess = lg.RegionAttemptSession()
-    for i in range(3):
-        lg.acquire_and_record(f"70000{i}", None, purchase=lambda: "acquired", journal_path=path,
-                              preflight=_ok_preflight,
-                              region_unavailable=True, region_session=sess, now=_now)
-    for i in range(2):
-        lg.acquire_and_record(f"80000{i}", None, purchase=lambda: None, journal_path=path,
-                              preflight=_ok_preflight,
-                              region_unavailable=True, region_session=sess, now=_now)
-    assert lg.read_counts(path, now=_now) == (5, 5)
-    v = lg.check_can_acquire("389801252", 0, journal_path=path, now=_now)
-    assert not v.allowed and "сутки" in v.reason
-
-
-def test_region_preflight_still_runs_first(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res, calls, sess = _region(path, preflight=lambda: "нужен патченый ipatool")
-    assert not res.allowed and res.code == lg.PREFLIGHT_BLOCKED and calls == []
-    assert res.reason == "нужен патченый ipatool"
-    assert not path.exists() and not sess.attempted("555000111")
-
-
-def test_region_never_substitutes_price(tmp_path):
-    """Гард не передаёт цену в purchase(): колбэк без аргументов, price в записи — null."""
-    path = tmp_path / "j.jsonl"
-    res, _, _ = _region(path, "acquired")
-    assert res.entry["price"] is None and res.entry["price_source"] == "apple_fixed_0"
-
-
-def test_normal_entries_have_no_price_source(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res = lg.acquire_and_record("389801252", 0, purchase=lambda: "acquired",
-                                journal_path=path, now=_now)
-    assert "price_source" not in res.entry
-    e = lg.record_acquire("389801253", journal_path=path, price=0, now=_now)
-    assert "price_source" not in e
-
-
-def test_parallel_region_attempts_respect_limit(tmp_path):
-    import threading
-
-    path = tmp_path / "j.jsonl"
-    sess = lg.RegionAttemptSession()
-    results = []
-
-    def worker(i):
-        results.append(lg.acquire_and_record(f"9000{i:02d}", None, purchase=lambda: "acquired",
-                                             journal_path=path, region_unavailable=True,
-                                             preflight=_ok_preflight,
-                                             region_session=sess, daily_limit=5, now=_now))
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert sum(r.recorded for r in results) == 5
-    assert lg.read_counts(path, now=_now) == (5, 5)
-
-
-# ------------------------------------------------- §1.14 п.3: preflight обязателен
-
-def test_region_requires_preflight(tmp_path):
-    """region_unavailable=True + price=None + preflight=None -> отказ до журнала/purchase."""
-    path = tmp_path / "j.jsonl"
-    called = []
-    sess = lg.RegionAttemptSession()
-    res = lg.acquire_and_record("555000111", None, purchase=lambda: called.append(1),
-                                journal_path=path, region_unavailable=True,
-                                region_session=sess, now=_now)
-    assert not res.allowed and not res.recorded and res.status is None
-    assert res.code == lg.REGION_PREFLIGHT_REQUIRED == "region_preflight_required"
-    assert res.entry is None and res.used_today == -1 and res.used_total == -1
-    assert called == []
-    assert not path.exists()
-    assert len(sess) == 0 and not sess.attempted("555000111")
-
-
-def test_region_explicit_none_preflight_refused_via_helper(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res, calls, sess = _region(path, "acquired", preflight=None)
-    assert not res.allowed and res.code == lg.REGION_PREFLIGHT_REQUIRED and calls == []
-    assert not path.exists() and len(sess) == 0
-
-
-def test_region_session_checked_before_preflight_requirement(tmp_path):
-    """Без сессии и без preflight — прежний код REGION_SESSION_REQUIRED."""
-    path = tmp_path / "j.jsonl"
-    res = lg.acquire_and_record("555000111", None, purchase=lambda: 1 / 0,
-                                journal_path=path, region_unavailable=True, now=_now)
-    assert res.code == lg.REGION_SESSION_REQUIRED and not path.exists()
-
-
-def test_region_with_preflight_proceeds(tmp_path):
-    path = tmp_path / "j.jsonl"
-    pf = []
-    res, calls, sess = _region(path, "acquired", preflight=lambda: pf.append(1) or True)
-    assert res.allowed and res.recorded and res.status == "acquired"
-    assert pf == [1] and calls == [1]
-    assert res.entry["price_source"] == lg.PRICE_SOURCE_APPLE_FIXED_0
-    assert sess.attempted("555000111")
-
-
-def test_normal_path_without_preflight_unchanged(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res = lg.acquire_and_record("389801252", 0, purchase=lambda: "acquired",
-                                journal_path=path, now=_now)
-    assert res.allowed and res.recorded and res.status == "acquired" and res.code is None
-    # и с флагом, но известной ценой 0 — обычный путь, preflight не требуется
-    res2 = lg.acquire_and_record("389801253", 0, purchase=lambda: "acquired",
-                                 journal_path=path, region_unavailable=True,
-                                 region_session=lg.RegionAttemptSession(), now=_now)
-    assert res2.recorded and "price_source" not in res2.entry
-
-
-def test_flag_off_unknown_price_without_preflight_is_plain_refusal(tmp_path):
-    path = tmp_path / "j.jsonl"
-    res = lg.acquire_and_record("555000111", None, purchase=lambda: 1 / 0,
-                                journal_path=path, now=_now)
-    assert not res.allowed and "цена не подтверждена" in res.reason
-    assert res.code != lg.REGION_PREFLIGHT_REQUIRED
-
-
-@pytest.mark.parametrize("price", [0.99, 149.0])
-def test_known_paid_price_with_flag_no_preflight_refused_as_paid(tmp_path, price):
-    """Цена известна (max известных > 0): не путь §1.14, отказ «платное»."""
-    path = tmp_path / "j.jsonl"
-    res = lg.acquire_and_record("555000111", price, purchase=lambda: 1 / 0,
-                                journal_path=path, region_unavailable=True,
-                                region_session=lg.RegionAttemptSession(), now=_now)
-    assert not res.allowed and "платное" in res.reason
+def test_failed_final_write_preserves_uncertain_result(tmp_path, monkeypatch):
+    path = tmp_path / "j"
+    writer = lg._write_entry
+    def fail_final(target, *args, **kwargs):
+        if target == path:
+            raise OSError("disk full")
+        return writer(target, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(lg, "_write_entry", fail_final)
+        with pytest.raises(OSError, match="disk full"):
+            lg.acquire_and_record("123", 0, journal_path=path, purchase=lambda: True)
+    assert lg.read_counts(path) == (1, 1)
+    assert _lines(path)[0]["status"] == "purchase_uncertain"

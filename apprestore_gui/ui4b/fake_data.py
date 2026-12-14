@@ -11,7 +11,6 @@ from pathlib import Path
 from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from apprestore_gui.ui4b.catalog import (
-    ACTION_NONE,
     ACTION_OFFLOADED,
     ACTION_STORE,
     GROUP_OFFLOADED,
@@ -152,6 +151,7 @@ class FakeSource(SourceBase):
         self.scenario = scenario
         self.connected = scenario != "disconnected"
         self.signed_in = scenario != "signin"
+        self.account_email = "demo@example.invalid" if self.signed_in else ""
         self.relogin = scenario == "relogin"
         self.online = scenario != "picker-offline"
         phone = [PhoneApp(name, store_id=sid) for sid, name in PHONE]
@@ -197,7 +197,10 @@ class FakeSource(SourceBase):
     def owned_store_ids(self) -> set[str] | None:
         return None if self.owned is None else set(self.owned)
 
-    def free_prices(self, store_ids: list[str]) -> dict[str, float | None]:
+    def _account_country(self) -> str:
+        return "us"
+
+    def free_prices(self, store_ids: list[str], *, country: str = "") -> dict[str, float | None]:
         self.lookups.append(list(store_ids))  # read-only, kept apart from actions
         return {sid: self.prices.get(sid) for sid in store_ids}
 
@@ -271,13 +274,16 @@ class FakeSource(SourceBase):
         self.account_email = ""
         self.changed.emit()
 
-    def restore_offloaded(self, keys: list[str]) -> None:
+    def restore_offloaded(self, keys: list[str], **_context: object) -> None:
         self.calls.append(("restore_offloaded", list(keys)))
 
-    def install_store(self, store_id: str) -> None:
+    def install_store(self, store_id: str, *, acquire: bool = False, expected_account: str = "",
+                      expected_country: str = "",
+                      expected_udid: str = "", expected_bundle_id: str = "") -> bool:
         self.calls.append(("install_store", store_id))
+        return True
 
-    def install_ipa(self, path: str) -> None:
+    def install_ipa(self, path: str, **_context: object) -> None:
         self.calls.append(("install_ipa", path))
 
 

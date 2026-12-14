@@ -112,22 +112,22 @@ def _signal(message: str) -> str:
     return fragments[best]
 
 
-def is_license_missing(message: str) -> bool:
-    """True when the failure means "no license on this Apple ID".
-
-    Only for attempts made without ``--purchase``: only then may AppRestore
-    go through the license gate (price==0, limits, journal) and retry.
-    """
-
-    raw = (message or "").strip()
-    if not raw or "with --purchase:" in raw.casefold():
+def is_license_missing(message: str, *, store_id: str = "") -> bool:
+    """Read only the primary download's error, never IDs or secondary attempts."""
+    text = _body(message or "").casefold()
+    if not text or "with --purchase:" in text:
         return False
-    low = _signal(raw).casefold()
-    if any(hint in low for hint in _AUTH + _NETWORK + _DEVICE + _REGION):
+    primary = re.search(r"\bstore=(\d+) without --purchase:\s*([^;]+)", text)
+    if primary:
+        if store_id and primary[1] != str(store_id):
+            return False
+        text = primary[2].rstrip(") .")
+    elif "without --purchase:" in text:
         return False
-    if any(hint in low for hint in _LICENSE):
-        return True
-    # A download that has not purchased yet. Apple often answers 2059
-    # instead of "license is required" when the card is gone from the
-    # public catalog. The gate still checks the price and the limits.
-    return any(hint in low for hint in _UNAVAILABLE)
+    if any(hint in text for hint in _AUTH + _NETWORK + _DEVICE + _REGION + _UNAVAILABLE):
+        return False
+    return bool(re.fullmatch(
+        r"(?:(?:failed to (?:download(?: app)?|get download info)|received error|error):\s*)*"
+        r"(?:license is required|license required|license not found|9610|failuretype[=: ]+9610)",
+        text.strip(" ."),
+    ))

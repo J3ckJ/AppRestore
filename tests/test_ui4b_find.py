@@ -92,7 +92,7 @@ def test_builtin_row_lines_bank_then_alias_and_never_brand(qapp) -> None:
 
 def test_archive_row_has_date_and_alias_but_never_the_bank_line(qapp) -> None:
     arch = hit(ARCH, "Демо Банк Онлайн", "Demo LLC", "wayback", 0.8, "20240312", dib=False)
-    c, src = controller(delisted=Delisted(archive=[arch]))
+    c, src = controller(archive_search=True, delisted=Delisted(archive=[arch]))
     c.finder.openWith("демо")
     (row,) = rows(c)
     assert row["line3"] == "Из архива · снимок 12 марта 2024"
@@ -127,11 +127,11 @@ def test_order_groups_dedupe_and_archive_only_as_fallback(qapp) -> None:
 
 def test_archive_runs_only_when_all_empty_and_switch_on(qapp) -> None:
     d = Delisted(archive=[hit(ARCH, "Редкое", "Dev", "wayback", 0.8, "20240101")])
-    c, src = controller(delisted=d)
+    c, src = controller(archive_search=True, delisted=d)
     c.finder.openWith("редкое")
     assert ("редкое", True) in d.calls
     assert c.finder.view["footnote"] == ARCHIVE_NOTE
-    assert [h["title"] for h in rows(c, "header")] == ["Удалено из App Store"]
+    assert [h["title"] for h in rows(c, "header")] == ["Другие совпадения"]
     assert rows(c, "header")[0]["note"] == F.DELISTED_NOTE
     # switch off: no request with network at all, no footnote, the settings link in empty
     d.calls.clear()
@@ -155,7 +155,7 @@ def test_no_request_to_web_archive_when_switch_off_with_maks_module(qapp, monkey
     seen = []
     engine = mod.DelistedSearch(fetcher=lambda url, h, t: seen.append(url) or b"[]")
     monkeypatch.setattr(mod, "_default", engine, raising=False)
-    c, src = controller(delisted=None, archive_search=False)
+    c = Restore4b(FakeSource("missing"), find_options={"spawn": lambda f: f()})
     c.finder.openWith("демо банк")
     assert seen == []
 
@@ -164,7 +164,7 @@ def test_spinner_while_archive_busy_and_late_answers_are_dropped(qapp) -> None:
     pending = []
     d = Delisted(archive=[hit(ARCH, "Редкое", "Dev", "wayback", 0.8, "20240101")])
     src = FakeSource("missing")
-    c = Restore4b(src, find_options={"delisted": d, "spawn": lambda f: pending.append(f)})
+    c = Restore4b(src, archive_search=True, find_options={"delisted": d, "spawn": lambda f: pending.append(f)})
     c.finder.openWith("редкое")
     pending.pop(0)()  # store search
     assert c.finder.view["spinner"] == F.SEARCHING_ARCHIVE
@@ -176,13 +176,13 @@ def test_spinner_while_archive_busy_and_late_answers_are_dropped(qapp) -> None:
 
 def test_archive_timeout_and_down_banner(qapp) -> None:
     d = Delisted(down=True)
-    c, _ = controller(delisted=d)
+    c, _ = controller(archive_search=True, delisted=d)
     c.finder.openWith("редкое")
     v = c.finder.view
     assert v["archiveNote"] == F.ARCHIVE_DOWN and v["spinner"] == ""
     assert c.finder.banner["text"] == ""  # the archive failing is not «offline»
     pending = []
-    c2 = Restore4b(FakeSource("missing"), find_options={"delisted": Delisted(), "spawn": pending.append})
+    c2 = Restore4b(FakeSource("missing"), archive_search=True, find_options={"delisted": Delisted(), "spawn": pending.append})
     c2.finder.openWith("редкое")
     pending.pop(0)()
     c2.finder._archive_timeout(c2.finder._gen)
@@ -294,9 +294,11 @@ def test_settings_archive_switch_persists_and_updates_check(qapp) -> None:
     c.archiveSearchChanged.connect(saved.append)
     c.link("Настройки")
     s = c.settings
-    assert s["open"] and s["archive"] and s["archiveNote"] == ARCHIVE_NOTE
+    assert s["open"] and not s["archive"] and s["archiveNote"] == ARCHIVE_NOTE
+    c.setArchiveSearch(True)
+    assert c.settings["archive"]
     c.setArchiveSearch(False)
-    assert saved == [False] and not c.settings["archive"]
+    assert saved == [True, False] and not c.settings["archive"]
     c.checkUpdates()
     import time
 
@@ -354,10 +356,10 @@ def test_apple_rejected_screen_mark_in_memory_no_region_group_no_retry(qapp, tmp
     assert c.pickerOpen
     c.clearAll()
     c.toggle(alfa.key)
+    from tests.test_ui4b_qml import wait
+
     c.restoreSelected()
-    for _ in range(5):
-        qapp.processEvents()
-    assert c.flow.running
+    wait(qapp, lambda: c.flow.running)
     src.installSettled.emit(alfa.store_id, False, STORE_REFUSED_TEXT)
     home = c.home
     assert home["state"] == STATE_APPLE_REJECTED
@@ -389,10 +391,10 @@ def test_store_mismatch_keeps_its_own_screen(qapp) -> None:
     c.clearAll()
     item = next(i for i in c.selection.items if i.store_id == sid)
     c.toggle(item.key)
+    from tests.test_ui4b_qml import wait
+
     c.restoreSelected()
-    for _ in range(5):
-        qapp.processEvents()
-    assert c.flow.running
+    wait(qapp, lambda: c.flow.running)
     src.installSettled.emit(sid, False, MESSAGES_RU[ErrorCode.STORE_MISMATCH])
     assert c.home["state"] == STATE_STORE_MISMATCH and c.home.get("cta2") == "Войти заново"
     assert c.flow.apple_rejected == set()
@@ -435,7 +437,7 @@ def test_same_name_archive_hits_show_each_developer_order_by_score_no_badges(qap
     arch = [hit(1001, "Cириус", "B Dev", "wayback", 0.7, "20250101"),
             hit(1002, "Cириус", "A Dev", "wayback", 0.8, "20250605"),
             hit(1003, "Cириус", "C Dev", "wayback", 0.65, "20240101")]
-    c, src = controller(delisted=Delisted(archive=arch))
+    c, src = controller(archive_search=True, delisted=Delisted(archive=arch))
     src.find_statuses = {"1001": RegionStatus.DELISTED, "1002": RegionStatus.DELISTED, "1003": RegionStatus.DELISTED}
     c.finder.openWith("сириус")
     got = rows(c)
@@ -507,27 +509,19 @@ def test_install_flag_only_from_region_probe_never_from_builtin_list(qapp, attem
     assert {r["actionNote"] for r in by.values()} == {F.UNKNOWN_PRICE}
 
 
-def test_find_install_goes_consent_with_k_then_flag_reaches_gate_registry(qapp, attempt_on) -> None:
+def test_find_delisted_is_read_only(qapp, attempt_on) -> None:
     from apprestore_core import delisted_attempt
+    from tests.test_ui4b_qml import wait
 
-    delisted_attempt.forget_all()
     c, src, by = _find_with({"11": RegionStatus.DELISTED})
     src.owned = set()
-    src.prices = {}  # lookup in the account country: no price
+    src.prices = {}
     c.finder.install("11", "Банк Один")
-    import time
-
-    deadline = time.monotonic() + 5
-    while delisted_attempt.flag_for("11") != "delisted" and time.monotonic() < deadline:
-        qapp.processEvents()
-        time.sleep(0.01)
+    wait(qapp, lambda: bool(c.flow.queue.entries))
     assert not c.consent.get("open")
-    assert delisted_attempt.flag_for("11") == "delisted"
-    assert delisted_attempt.attempted("11")
-    c.finder.openWith("банк")
-    by = {r["storeId"]: r for r in rows(c)}
-    assert by["11"]["action"] == ""  # one attempt per session: no second button
-    delisted_attempt.forget_all()
+    assert not c.flow.queue.entries[0].item.license_allowed
+    assert not delisted_attempt.flag_for("11")
+    assert not delisted_attempt.attempted("11")
 
 
 def test_signout_in_4b_resets_attempts_so_find_offers_again(qapp, attempt_on) -> None:
@@ -601,3 +595,26 @@ def test_query_changed_during_search_skips_remaining_metadata(qapp) -> None:
     assert checks == []
     assert c.finder.query == "новый"
     assert rows(c) == []
+
+
+@pytest.mark.parametrize("query", ("user@example.org", "https://example.org/apps.apple.com/ru/app/id492224193"))
+def test_find_does_not_forward_email_or_unrelated_link(qapp, query) -> None:
+    jobs = []
+    engine = Delisted()
+    c = Restore4b(FakeSource("missing"), archive_search=True, find_options={"delisted": engine, "spawn": jobs.append})
+    c.finder.openWith(query)
+    assert not jobs and not engine.calls
+    assert c.finder.view["empty"] and not c.finder.view["emptyLink"]
+
+
+def test_account_change_forgets_cached_purchases_and_pending_search(qapp) -> None:
+    src = FakeSource("missing")
+    src.purchase_rows = lambda: [{"trackId": "123456789", "name": "Personal"}]
+    pending = []
+    c = Restore4b(src, find_options={"spawn": pending.append})
+    c.openFind("Personal")
+    assert rows(c)[0]["name"] == "Personal"
+    src.account_email = "other@example.invalid"
+    src.changed.emit()
+    pending.pop()()
+    assert not c.finder.open and not c.finder.query and not rows(c)

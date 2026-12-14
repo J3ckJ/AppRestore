@@ -215,9 +215,11 @@ def test_url_has_only_ids_and_country():
 
 
 def test_default_fetcher_no_cookie_handler(monkeypatch):
+    monkeypatch.setattr(rp.public_http, "budget", rp.public_http.RequestBudget())
     captured = {}
 
     class FakeResp(io.BytesIO):
+        def geturl(self): return captured["req"].full_url
         status = 200
         def __enter__(self): return self
         def __exit__(self, *a): return False
@@ -236,7 +238,8 @@ def test_default_fetcher_no_cookie_handler(monkeypatch):
     monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
     rp._default_fetcher("https://itunes.apple.com/lookup?id=1&country=us",
                         rp.HEADERS, 5)
-    assert captured["handlers"] == ()  # без HTTPCookieProcessor/auth
+    assert len(captured["handlers"]) == 1
+    assert isinstance(captured["handlers"][0], urllib.request.HTTPRedirectHandler)
     assert captured["addheaders"] == []
     req = captured["req"]
     assert req.get_method() == "GET"
@@ -403,7 +406,9 @@ def test_garbage_price_is_ignored(bad):
     store = FakeStore({"RU": set(), "US": {2}}, prices={"US": {2: bad}})
     probe, _ = make(store)
     r = probe.classify_detailed([2], "RU")[2]
-    assert r.status is RegionStatus.NOT_IN_REGION and r.known_price is None
+    # NaN and Infinity make the entire JSON document invalid.
+    status = RegionStatus.UNKNOWN if isinstance(bad, float) else RegionStatus.NOT_IN_REGION
+    assert r.status is status and r.known_price is None
 
 
 def test_delisted_has_no_known_price():
@@ -477,4 +482,4 @@ def test_max_known_price_contract_with_license_guard(tmp_path):
     assert r[3].status is RegionStatus.DELISTED and r[3].known_price is None
     unknown = lg.check_can_acquire("3", r[3].known_price, journal_path=path,
                                    region_unavailable=True)
-    assert unknown.allowed and unknown.region_exception is True
+    assert not unknown.allowed and not unknown.region_exception

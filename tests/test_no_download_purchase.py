@@ -105,10 +105,11 @@ def test_grants_are_minted_by_the_gate_only() -> None:
 
 
 # `auth info --format json` of Макс's patched ipatool (auth-info-country.md),
-# signed in, without the email field.
+# signed in with a synthetic address.
 AUTH_INFO_US: dict[str, object] = {
     "level": "info",
     "name": "Test User",
+    "email": "test@example.invalid",
     "storeFront": "143441-1,34",
     "countryCode": "US",
     "success": True,
@@ -131,7 +132,10 @@ class FakeIpatool:
         self.calls.append(command)
         if "purchase" in command:
             self.licensed = True
-            return CommandResult(command, 0, json.dumps({"success": True}) + "\n", "")
+            output = json.dumps({"appId": STORE, "purchaseAttempt": {
+                "httpStatus": 200, "outcome": "granted", "pricingParameters": "STDQ",
+            }}) + "\n" + json.dumps({"appId": STORE, "alreadyOwned": False, "success": True})
+            return CommandResult(command, 0, output + "\n", "")
         if "download" in command:
             if not self.licensed:
                 return CommandResult(command, 1, "", 'ERR error="license is required" success=false')
@@ -152,7 +156,7 @@ class FakeIpatool:
 
 @pytest.fixture()
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    runner = FakeIpatool(make_ipa(tmp_path / "good.ipa"))
+    runner = FakeIpatool(make_ipa(tmp_path / "good.ipa", store_id=STORE))
     journal = tmp_path / "licenses_acquired.jsonl"
     monkeypatch.setenv("APPRESTORE_LICENSE_JOURNAL", str(journal))
     price = {"value": 0.0}
@@ -162,7 +166,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         license_gate,
         "lookup_offer",
         lambda s, countries=None: {"storeId": s, "bundleId": "com.example.alpha",
-                                   "price": price["value"], "country": "ru"},
+                                   "price": price["value"], "country": countries[0]},
     )
     with patch("apprestore_core.tools.resolve_tool", return_value="ipatool"), patch.object(
         AppRestoreTools, "_tool", return_value="ipatool"
@@ -183,7 +187,11 @@ def _fill_limit(journal: Path) -> None:
 def _run_cli(runner: FakeIpatool, root: Path, *argv: str) -> int:
     from apprestore_core import cli
 
-    with patch("apprestore_core.service.AppRestoreTools", lambda **_kw: AppRestoreTools(runner)):  # type: ignore[arg-type]
+    class RecordingTools(AppRestoreTools):
+        def __init__(self, **kwargs):
+            super().__init__(runner, **kwargs)
+
+    with patch("apprestore_core.service.AppRestoreTools", RecordingTools):
         return cli.main(["--ipa-dir", str(root / "lib"), "--cache-dir", str(root / "cache"), *argv])
 
 
@@ -291,7 +299,7 @@ def test_widgets_checkbox_refuses_over_limit(world, which) -> None:
 
 def test_cli_bundle_id_is_looked_up_in_account_country_then_gated(world) -> None:
     runner, root, journal, _price = world
-    runner.auth = {"storeFront": "143469-16,29", "success": True}  # RU, no countryCode
+    runner.auth = {"email": "test@example.invalid", "storeFront": "143469-16,29", "success": True}  # RU, no countryCode
     asked: list[tuple[str, tuple[str, ...] | None]] = []
 
     def lookup(bundle_id, countries=None):
@@ -309,7 +317,7 @@ def test_cli_bundle_id_is_looked_up_in_account_country_then_gated(world) -> None
 
 def test_cli_bundle_id_falls_back_to_the_country_list(world) -> None:
     runner, root, _journal, _price = world
-    runner.auth = {"storeFront": "143517-2,32", "success": True}  # KZ, no countryCode
+    runner.auth = {"email": "test@example.invalid", "storeFront": "143517-2,32", "success": True}  # KZ, no countryCode
     asked: list[object] = []
 
     def lookup(bundle_id, countries=None):

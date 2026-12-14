@@ -22,7 +22,7 @@ def test_store_failure_tracks_the_operation_not_just_the_error_text(
     calls = []
     core = SimpleNamespace(
         tools=SimpleNamespace(account_country=lambda: "ru"),
-        restore_by_store_id=lambda udid, sid: calls.append((udid, sid)),
+        restore_by_store_id=lambda udid, sid, **kwargs: calls.append((udid, sid)),
     )
     session = SimpleNamespace(service=SimpleNamespace(core=core), installProgress=SimpleNamespace(emit=lambda *_: None))
 

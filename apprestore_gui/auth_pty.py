@@ -6,9 +6,6 @@ import json
 import os
 import queue
 import re
-import select
-import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -16,10 +13,10 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from apprestore_core.account_state import forget_session, live_dir, mark_active, session_lock
 from apprestore_core.command import CommandError, Runner, child_env, windows_creationflags
 from apprestore_core.models import CommandResult
 from apprestore_core.tools import AppRestoreTools
@@ -33,18 +30,12 @@ class AuthResult:
 
 
 def _which_ipatool() -> str | None:
-    # resolve_tool prefers the ipatool bundled next to the app, then PATH.
-    try:
-        from apprestore_core.paths import resolve_tool
+    from apprestore_core.paths import resolve_tool
 
-        path = resolve_tool("ipatool")
-        if path:
-            return path
-    except Exception:
-        pass
-    return shutil.which("ipatool")
+    return resolve_tool("ipatool")
 
 
+@session_lock()
 def login_with_prompts(
     email: str,
     password: str,
@@ -55,7 +46,7 @@ def login_with_prompts(
     on_output: Callable[[str], None] | None = None,
 ) -> AuthResult:
     """
-    Spawn `ipatool auth login --email …` and answer common prompts.
+    Spawn `ipatool auth login` and answer common prompts without putting secrets in argv.
 
     On POSIX uses pty. On Windows tries pywinpty, else returns a clear error
     (Windows GUI build should vendor pywinpty).
@@ -65,7 +56,7 @@ def login_with_prompts(
         return AuthResult(False, "Укажите корректный email Apple ID")
     ipatool = _which_ipatool()
     if not ipatool:
-        return AuthResult(False, "ipatool не найден. Установите AppRestore или добавьте ipatool в PATH.")
+        return AuthResult(False, "ipatool не найден. Обновите AppRestore вместе с защищённой версией ipatool.")
 
     # One driver on every platform (pywinpty on Windows, a POSIX pty elsewhere):
     # Apple ID and password through the terminal prompts, output scrubbed.
@@ -81,17 +72,6 @@ def login_with_prompts(
         cancel=None,
         timeout=timeout,
     )
-
-
-def _feed_answers(buffer: str, answers: list[tuple[str, str, bool]]) -> tuple[str, list[str]]:
-    """Match prompt fragments case-insensitively; return remaining buffer and writes."""
-    writes: list[str] = []
-    lower = buffer.lower()
-    remaining = buffer
-    for needle, value, used_flag_name in list(answers):
-        # answers items: (needle, value, already_sent_box) - we mutate via sentinel in list
-        pass
-    return remaining, writes
 
 
 class PosixPtyProcess:
@@ -325,7 +305,7 @@ def _explain_login_failure(exit_status: object, transcript: str, *, code_sent: b
         return "Apple не приняла запрос входа (пустой ответ HTTP 204). Попробуйте ещё раз через пару минут."
     if "http 301" in text:
         return "Apple не приняла вход. Попробуйте ещё раз позже."
-    return f"Вход не удался (код {exit_status}). Текст ipatool показан выше."
+    return f"Вход не удался (код {exit_status}). Проверьте подключение и повторите вход."
 
 
 def extract_json_document(text: str) -> str | None:
@@ -362,7 +342,7 @@ def keychain_has_saved_account() -> bool:
     keyring returns "item not found" and never asks for the passphrase.
     """
 
-    return (Path.home() / ".ipatool" / "account").is_file()
+    return (live_dir() / "account").is_file()
 
 
 def classify_keychain_unlock(exit_status: object, transcript: str) -> AuthResult:
@@ -393,6 +373,7 @@ def classify_keychain_unlock(exit_status: object, transcript: str) -> AuthResult
     )
 
 
+@session_lock()
 def unlock_keychain(passphrase: str) -> AuthResult:
     """Check the keychain passphrase the way the terminal does, without a console."""
 
@@ -413,6 +394,12 @@ def unlock_keychain(passphrase: str) -> AuthResult:
         inbox=None,
         cancel=None,
     )
+
+
+def _progress_only(text: str) -> str:
+    """Never send raw streams to the GUI, even if secrets cross read boundaries."""
+    progress = re.findall(r"downloading\s+(\d{1,3})\s*%", text, re.IGNORECASE)
+    return f"downloading {int(progress[-1])}%" if progress and int(progress[-1]) <= 100 else "…"
 
 
 def run_stdin_command(
@@ -449,8 +436,8 @@ def run_stdin_command(
             env=child_env(env),
             **popen_kwargs,  # type: ignore[arg-type]
         )
-    except OSError as exc:
-        return CommandResult(command, 127, "", f"could not start ipatool: {exc}")
+    except OSError:
+        return CommandResult(command, 127, "", "could not start ipatool")
     try:
         assert proc.stdin is not None
         proc.stdin.write((passphrase + "\n").encode("utf-8"))
@@ -491,11 +478,10 @@ def run_stdin_command(
         if not text:
             open_streams -= 1
             continue
-        text = _visible_output(text, (passphrase,))
         parts[name].append(text)
         if on_output is not None and text:
-            on_output(text)
-        if stop_when is not None and stop_when("".join(parts["out"] + parts["err"])):
+            on_output(_progress_only(text))
+        if stop_when is not None and stop_when(_visible_output("".join(parts["out"] + parts["err"]), (passphrase,))):
             _terminate_process_tree(proc)  # type: ignore[arg-type]
             stopped = True
             break
@@ -506,7 +492,12 @@ def run_stdin_command(
         code = 124
     if stopped and code is None:
         code = 1
-    return CommandResult(command, int(code), "".join(parts["out"]), "".join(parts["err"]))
+    # The trusted tool never echoes stdin. Replacing substrings in a successful
+    # JSON response can corrupt field names or change the verified Apple ID.
+    stdout = "".join(parts["out"])
+    if code != 0 or not _command_wants_json(command):
+        stdout = _visible_output(stdout, (passphrase,))
+    return CommandResult(command, int(code), stdout, _visible_output("".join(parts["err"]), (passphrase,)))
 
 
 def run_pty_command(
@@ -532,8 +523,8 @@ def run_pty_command(
             env=process_env,
             dimensions=(32, 120),
         )
-    except Exception as exc:
-        return CommandResult(command, 127, "", f"could not start ipatool: {exc}")
+    except Exception:
+        return CommandResult(command, 127, "", "could not start ipatool")
 
     chunks: queue.Queue[str] = queue.Queue()
 
@@ -564,18 +555,18 @@ def run_pty_command(
             if not proc.isalive():
                 break
             continue
-        text = _visible_output(raw, (passphrase,))
+        text = _visible_output(raw, ())
         if kept < limit and text:
             parts.append(text[: limit - kept])
             kept += len(parts[-1])
         buf = (buf + text)[-2000:]
         if on_output is not None and text:
-            on_output(text)
+            on_output(_progress_only(text))
         if (not sent) and passphrase and _prompt_hit(buf, _PASSPHRASE_HINTS):
             proc.write(passphrase + "\r")
             sent = True
             buf = ""
-        if stop_when is not None and stop_when("".join(parts)):
+        if stop_when is not None and stop_when(_visible_output("".join(parts), (passphrase,))):
             try:
                 proc.terminate(force=True)
             except Exception:
@@ -595,7 +586,7 @@ def run_pty_command(
             raw = chunks.get_nowait()
         except queue.Empty:
             break
-        text = _visible_output(raw, (passphrase,))
+        text = _visible_output(raw, ())
         if kept < limit and text:
             parts.append(text[: limit - kept])
             kept += len(parts[-1])
@@ -617,10 +608,10 @@ def run_pty_command(
         code = 124
     if code is None:
         code = 1
-    transcript = "".join(parts)
+    transcript = _visible_output("".join(parts), (passphrase,))
     stdout = transcript
     if _command_wants_json(command):
-        stdout = extract_json_document(transcript) or ""
+        stdout = extract_json_document("".join(parts) if code == 0 else transcript) or ""
     stderr = "" if int(code) == 0 else transcript
     return CommandResult(command, int(code), stdout, stderr)
 
@@ -739,6 +730,7 @@ def _prompt_hit(buffer: str, hints: tuple[str, ...]) -> bool:
     return any(hint in folded for hint in hints)
 
 
+@session_lock()
 def probe_keychain() -> str:
     """Как терминал видит сессию, но без вопроса в консоль.
 
@@ -798,7 +790,12 @@ class AppleLogin(QThread):
         self._proc: object | None = None
 
     def submit(self, kind: str, value: str) -> None:
-        self._inbox.put((kind, value))
+        if not value or any(c in value for c in "\r\n\0"):
+            return
+        if kind == "code" and not re.fullmatch(r"[0-9]{6}", value):
+            return
+        if kind in ("code", "passphrase"):
+            self._inbox.put((kind, value))
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -811,32 +808,8 @@ class AppleLogin(QThread):
 
     def run(self) -> None:
         try:
-            state = probe_keychain()
-            if state == "in":
-                result = AuthResult(True, "Сессия уже открыта. Повторный вход не нужен.")
-            elif state == "locked":
-                if not self._passphrase:
-                    self.need_input.emit("passphrase")
-                    result = AuthResult(
-                        False,
-                        "Сессия Apple ID уже сохранена. В терминале ipatool спрашивает пароль связки ключей — это не пароль Apple ID. Введите его в нижнее поле и нажмите «Открыть сессию».",
-                    )
-                else:
-                    result = _drive_windows_unlock(
-                        passphrase=self._passphrase,
-                        on_output=self.output.emit,
-                        on_status=self.status.emit,
-                        on_need=self.need_input.emit,
-                        inbox=self._inbox,
-                        cancel=self._cancel,
-                        capture_proc=self._remember_proc,
-                    )
-            else:
-                result = _drive_windows_login(
-                    email=self._email,
-                    password=self._password,
-                    code=self._code,
-                    passphrase=self._passphrase,
+            with session_lock():
+                callbacks = dict(
                     on_output=self.output.emit,
                     on_status=self.status.emit,
                     on_need=self.need_input.emit,
@@ -844,10 +817,33 @@ class AppleLogin(QThread):
                     cancel=self._cancel,
                     capture_proc=self._remember_proc,
                 )
-        except Exception as exc:  # noqa: BLE001 - the window must show the failure
-            result = AuthResult(False, f"Вход не запустился: {exc}")
-        # nothing of the answers stays in this object once ipatool has answered
-        self._password = self._code = ""
+                # An explicit login must never be satisfied by auth info for
+                # the currently open account. ipatool verifies the entered ID
+                # against the account returned by Apple before signalling success.
+                if any(c in value for value in (self._email, self._password, self._passphrase, self._code)
+                       for c in "\r\n\0"):
+                    result = AuthResult(False, "В полях входа недопустимы переносы строк.")
+                elif self._cancel.is_set():
+                    result = AuthResult(False, "Вход отменён.")
+                elif self._email and self._password:
+                    result = _drive_windows_login(
+                        email=self._email, password=self._password, code=self._code,
+                        passphrase=self._passphrase, **callbacks,
+                    )
+                    if result.ok and result.session_open:
+                        forget_session(self._email)
+                        mark_active(self._email)
+                elif self._passphrase and not self._email and not self._password:
+                    result = _drive_windows_unlock(passphrase=self._passphrase, **callbacks)
+                else:
+                    result = AuthResult(False, "Введите почту и пароль Apple ID.")
+        except BlockingIOError:
+            result = AuthResult(False, "Другой запрос использует сессию. Попробуйте позже.")
+        except Exception:  # noqa: BLE001 - errors from the PTY may contain credentials
+            result = AuthResult(False, "Не удалось завершить вход. Проверьте сессию и повторите.")
+        finally:
+            self._password = self._code = self._passphrase = self._email = ""
+            self._proc = None
         while True:
             try:
                 self._inbox.get_nowait()
@@ -874,7 +870,7 @@ def _drive_windows_unlock(
         return AuthResult(False, "Введите пароль связки ключей.")
     ipatool = _which_ipatool()
     if not ipatool:
-        return AuthResult(False, "ipatool не найден. Установите AppRestore или добавьте ipatool в PATH.")
+        return AuthResult(False, "ipatool не найден. Обновите AppRestore вместе с защищённой версией ipatool.")
     pty_process = _load_pty_process()
     if pty_process is None:
         return AuthResult(
@@ -895,8 +891,8 @@ def _drive_windows_unlock(
             env=env,
             dimensions=(32, 100),
         )
-    except Exception as exc:
-        return AuthResult(False, f"Не удалось запустить ipatool: {exc}")
+    except Exception:
+        return AuthResult(False, "Не удалось запустить ipatool.")
     if capture_proc:
         capture_proc(proc)
 
@@ -944,11 +940,9 @@ def _drive_windows_unlock(
             if not proc.isalive():
                 break
             continue
-        text = _visible_output(raw, tuple(secrets))
+        text = _visible_output(raw, ())
         if text:
-            transcript = (transcript + text)[-4000:]
-            if on_output:
-                on_output(text)
+            transcript = (transcript + _visible_output(text, tuple(secrets)))[-4000:]
         buf = (buf + text)[-2000:]
         if (not sent) and _prompt_hit(buf, _PASSPHRASE_HINTS):
             proc.write(passphrase + "\r")
@@ -996,7 +990,7 @@ def _drive_windows_login(
         return AuthResult(False, "Введите пароль Apple ID")
     ipatool = _which_ipatool()
     if not ipatool:
-        return AuthResult(False, "ipatool не найден. Установите AppRestore или добавьте ipatool в PATH.")
+        return AuthResult(False, "ipatool не найден. Обновите AppRestore вместе с защищённой версией ipatool.")
     pty_process = _load_pty_process()
     if pty_process is None:
         return AuthResult(
@@ -1024,8 +1018,8 @@ def _drive_windows_login(
             env=env,
             dimensions=(32, 100),
         )
-    except Exception as exc:
-        return AuthResult(False, f"Не удалось запустить ipatool: {exc}")
+    except Exception:
+        return AuthResult(False, "Не удалось запустить ipatool.")
     if capture_proc:
         capture_proc(proc)
 
@@ -1099,13 +1093,15 @@ def _drive_windows_login(
                 elapsed = int(time.monotonic() - started)
                 say(f"Всё ещё ждём ipatool, прошло {elapsed} с.")
             continue
-        text = scrub.feed(_visible_output(raw, tuple(secrets)))
+        # Match the tool's prompt before replacing secrets. A password may
+        # itself be the word "password". Only fixed labels reach the UI.
+        text = scrub.feed(_visible_output(raw, ()))
         if text:
-            transcript = (transcript + text)[-6000:]  # in memory only, never written out
-            if on_output:
-                on_output(text)
+            transcript = (transcript + _visible_output(text, tuple(secrets)))[-6000:]  # in memory only, never written out
         buf = (buf + text)[-2000:]
         if (not sent_email) and _prompt_hit(buf, ("enter apple id",)):
+            if on_output:
+                on_output(_visible_output(PROMPT_APPLE_ID, tuple(secrets)))
             proc.write(email + "\r")
             sent_email = True
             buf = ""
@@ -1122,6 +1118,8 @@ def _drive_windows_login(
                 say("ipatool спрашивает пароль связки ключей. Введите его и нажмите «Отправить».")
             continue
         if (not sent_code) and _prompt_hit(buf, _CODE_HINTS):
+            if on_output and not asked_code:
+                on_output(_visible_output(PROMPT_CODE, tuple(secrets)))
             if code:
                 proc.write(code + "\r")
                 sent_code = True
@@ -1133,6 +1131,8 @@ def _drive_windows_login(
                 say("Нужен код из сообщения Apple. Введите его выше и нажмите «Отправить код».")
             continue
         if (not sent_password) and _prompt_hit(buf, _PASSWORD_HINTS):
+            if on_output:
+                on_output(_visible_output(PROMPT_PASSWORD, tuple(secrets)))
             proc.write(password + "\r")
             sent_password = True
             said_wait = True

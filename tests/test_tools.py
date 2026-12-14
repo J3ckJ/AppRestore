@@ -151,12 +151,17 @@ class ToolArgumentTests(unittest.TestCase):
     def test_purchase_is_its_own_json_command_and_needs_a_grant(self, _resolve: object) -> None:
         from apprestore_core.purchase_grant import PurchaseGrant, PurchaseNotAllowed, _mint
 
-        self.runner.stdout = '{"alreadyOwned":false,"level":"info","success":true}\n'
-        payload = self.tools.purchase_license("1234567890", grant=_mint("1234567890"))
-        args = self.runner.calls[-1][0]
-        self.assertEqual(
-            args, ("ipatool", "--format", "json", "purchase", "--app-id", "1234567890")
+        self.runner.stdout = (
+            '{"appId":1234567890,"purchaseAttempt":{"httpStatus":200,"outcome":"granted","pricingParameters":"STDQ"}}\n'
+            '{"alreadyOwned":false,"appId":1234567890,"level":"info","success":true}\n'
         )
+        payload = self.tools.purchase_license("1234567890", grant=_mint("1234567890", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha"))
+        args = self.runner.calls[-1][0]
+        self.assertEqual(args[:4], ("ipatool", "--format", "json", "purchase"))
+        self.assertIn("--expected-account-sha256", args)
+        self.assertNotIn("buyer@example.invalid", args)
+        self.assertEqual(args[-6:], ("--expected-country", "us", "--expected-bundle-id",
+                                     "com.example.alpha", "--app-id", "1234567890"))
         self.assertNotIn("download", args)
         self.assertIs(payload["success"], True)
         calls = len(self.runner.calls)
@@ -164,10 +169,10 @@ class ToolArgumentTests(unittest.TestCase):
         with self.assertRaises(PurchaseNotAllowed):
             self.tools.purchase_license("1234567890", grant=None)
         with self.assertRaises(PurchaseNotAllowed):
-            self.tools.purchase_license("1234567890", grant=_mint("999"))
+            self.tools.purchase_license("1234567890", grant=_mint("999", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha"))
         with self.assertRaises(PurchaseNotAllowed):
             PurchaseGrant("1234567890", _key=object())
-        grant = _mint("1234567890")
+        grant = _mint("1234567890", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha")
         self.tools.purchase_license("1234567890", grant=grant)
         with self.assertRaises(PurchaseNotAllowed):  # one-shot
             self.tools.purchase_license("1234567890", grant=grant)
@@ -183,13 +188,13 @@ class ToolArgumentTests(unittest.TestCase):
             '"level":"error","success":false}\n'
         )
         with self.assertRaises(ToolUnavailable) as caught:
-            self.tools.purchase_license("1", grant=_mint("1"))
+            self.tools.purchase_license("1", grant=_mint("1", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha"))
         self.assertIn("failed to purchase", str(caught.exception))
 
         self.runner.returncode = 0
         self.runner.stdout = '{"success":false,"error":"license is required"}'
         with self.assertRaises(ToolUnavailable):
-            self.tools.purchase_license("1", grant=_mint("1"))
+            self.tools.purchase_license("1", grant=_mint("1", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha"))
 
     @patch("apprestore_core.tools.resolve_tool", return_value="ipatool")
     def test_download_failure_keeps_the_tool_text(self, _resolve: object) -> None:
@@ -288,7 +293,8 @@ class ToolArgumentTests(unittest.TestCase):
                 ok, _detail = self.tools._ipatool_check("ipatool")
                 self.assertFalse(ok)
 
-        self.runner.stdout = f"ipatool v{IPATOOL_VERSION}"
+        from apprestore_core.paths import IPATOOL_BUILD
+        self.runner.stdout = f"ipatool version {IPATOOL_BUILD}"
         ok, _detail = self.tools._ipatool_check("ipatool")
         self.assertTrue(ok)
 
@@ -848,24 +854,20 @@ class IpatoolProxyEnvironmentTests(unittest.TestCase):
             self.assertEqual(self.tools._resolve_ipatool_proxy_env(), {})
         system_proxy.assert_not_called()
 
-    @patch("apprestore_core.tools.proxy_is_reachable", return_value=False)
     @patch("apprestore_core.tools.windows_system_proxy")
-    def test_unreachable_system_proxy_is_not_injected(
+    def test_unreachable_system_proxy_still_applies(
         self,
         system_proxy: Mock,
-        _reachable: Mock,
     ) -> None:
         # Системный прокси часто указывает на выключенный VPN-клиент.
         system_proxy.return_value = ("http://127.0.0.1:10809", "localhost")
         with _without_proxy_environment():
-            self.assertEqual(self.tools._resolve_ipatool_proxy_env(), {})
+            self.assertEqual(self.tools._resolve_ipatool_proxy_env()["HTTPS_PROXY"], "http://127.0.0.1:10809")
 
-    @patch("apprestore_core.tools.proxy_is_reachable", return_value=True)
     @patch("apprestore_core.tools.windows_system_proxy")
     def test_reachable_system_proxy_reaches_ipatool(
         self,
         system_proxy: Mock,
-        _reachable: Mock,
     ) -> None:
         system_proxy.return_value = ("http://127.0.0.1:10809", "localhost,::1")
         with _without_proxy_environment():
@@ -880,29 +882,25 @@ class IpatoolProxyEnvironmentTests(unittest.TestCase):
             },
         )
 
-    @patch("apprestore_core.tools.proxy_is_reachable", return_value=False)
     @patch("apprestore_core.tools.windows_system_proxy", return_value=None)
     @patch("apprestore_core.tools.macos_system_proxy")
-    def test_unreachable_macos_system_proxy_is_not_injected(
+    def test_unreachable_macos_system_proxy_still_applies(
         self,
         system_proxy: Mock,
         _windows_system_proxy: Mock,
-        _reachable: Mock,
     ) -> None:
         # Системный прокси в Network preferences часто указывает на
         # выключенный VPN-клиент.
         system_proxy.return_value = ("http://127.0.0.1:10809", "localhost")
         with _without_proxy_environment():
-            self.assertEqual(self.tools._resolve_ipatool_proxy_env(), {})
+            self.assertEqual(self.tools._resolve_ipatool_proxy_env()["HTTPS_PROXY"], "http://127.0.0.1:10809")
 
-    @patch("apprestore_core.tools.proxy_is_reachable", return_value=True)
     @patch("apprestore_core.tools.windows_system_proxy", return_value=None)
     @patch("apprestore_core.tools.macos_system_proxy")
     def test_reachable_macos_system_proxy_reaches_ipatool(
         self,
         system_proxy: Mock,
         _windows_system_proxy: Mock,
-        _reachable: Mock,
     ) -> None:
         system_proxy.return_value = ("http://127.0.0.1:10809", "localhost,::1")
         with _without_proxy_environment():
@@ -923,7 +921,7 @@ class IpatoolProxyEnvironmentTests(unittest.TestCase):
         _resolve: Mock,
     ) -> None:
         proxy = {"HTTPS_PROXY": "http://127.0.0.1:10809"}
-        self.tools._ipatool_proxy_env = proxy
+        self.tools._resolve_ipatool_proxy_env = lambda: proxy
 
         self.tools.ipatool_login("owner@example.com")
         with tempfile.TemporaryDirectory() as directory:

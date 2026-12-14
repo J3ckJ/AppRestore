@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+import os
 import json
 import plistlib
+from xml.parsers.expat import ExpatError
 import re
 import threading
 import time
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from . import __version__
+from . import public_http
 from .ipa import IpaError, validate_bundle_id
 from .known_apps import parse_app_store_id
 from .models import InstalledApp, IpaMetadata, MissingApp, OffloadedApp
@@ -62,6 +65,16 @@ _CATALOG_SOURCE_STAGE_SECONDS = 12.0
 
 class CatalogError(ValueError):
     pass
+
+
+class OfferUnavailable(CatalogError):
+    """Safe reason to show when a fresh license check cannot establish a price."""
+
+
+_RATE_LIMITED = "Каталог Apple ограничил частоту запросов. Подождите перед новой проверкой."
+_TRANSPORT_ERROR = "Не удалось связаться с каталогом Apple. Лицензия не запрашивалась."
+_INVALID_OFFER = "Данные магазина неполны или противоречат друг другу. Лицензия не запрашивалась."
+_NO_OFFER = "Приложение не найдено в магазине текущего аккаунта. Лицензия не запрашивалась."
 
 
 class _BoundedTtlCache:
@@ -309,15 +322,25 @@ def enrich_app_record(info: Mapping[str, Any]) -> dict[str, Any]:
     return enriched
 
 
+def _imazing_plist(path: Path) -> object:
+    # An interrupted catalogue update must not take down the device inventory.
+    limit = 32 * 1024 * 1024
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    return plistlib.loads(data) if len(data) <= limit else None
+
+
 def load_imazing_catalog(candidates: list[Path]) -> dict[str, str]:
     result: dict[str, str] = {}
     for candidate in candidates:
         if not candidate.is_file():
             continue
         try:
-            with candidate.open("rb") as handle:
-                payload = plistlib.load(handle)
-        except (OSError, plistlib.InvalidFileException):
+            payload = _imazing_plist(candidate)
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException,
+                ExpatError, OverflowError, RecursionError, IndexError):
             continue
         if not isinstance(payload, Mapping):
             continue
@@ -342,9 +365,9 @@ def load_imazing_app_records(candidates: list[Path]) -> dict[str, dict[str, Any]
         if not candidate.is_file():
             continue
         try:
-            with candidate.open("rb") as handle:
-                payload = plistlib.load(handle)
-        except (OSError, plistlib.InvalidFileException):
+            payload = _imazing_plist(candidate)
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException,
+                ExpatError, OverflowError, RecursionError, IndexError):
             continue
         if not isinstance(payload, Mapping):
             continue
@@ -414,6 +437,8 @@ def parse_missing_apps(
             continue
         record = imazing_records.get(bundle_id) or {}
         local = local_by_bundle.get(bundle_id)
+        if local and record.get("version") not in (None, "", "?", local.version):
+            local = None  # A different version needs an explicit file choice.
         store_id = _store_id_from_value(record.get("store_id"))
         if store_id:
             store_match = "exact-imazing"
@@ -449,7 +474,7 @@ def parse_missing_apps(
 def lookup_itunes_store_id(
     bundle_id: str,
     *,
-    countries: tuple[str, ...] = ("", "ru", "us", "gb", "de"),
+    countries: tuple[str, ...] = ("ru", "us"),
 ) -> str | None:
     """Resolve a numeric App Store ID via the public iTunes Lookup API."""
     import urllib.parse
@@ -504,16 +529,8 @@ def lookup_itunes_store_id(
     return None
 
 
-_ITUNES_SEARCH_COUNTRIES: tuple[str, ...] = (
-    "ru",
-    "us",
-    "kz",
-    "ae",
-    "tr",
-    "de",
-    "gb",
-    "",
-)
+_ITUNES_SEARCH_COUNTRIES = ("ru", "us")
+_FETCH_LOCKS = tuple(threading.Lock() for _ in range(64))
 _HTTP_UA = f"AppRestore/{__version__} (+local; app discovery)"
 _HTTP_JSON_CACHE = _BoundedTtlCache(max_entries=_HTTP_CACHE_MAX_ENTRIES)
 
@@ -579,17 +596,39 @@ def _read_bounded_response(response: object, *, max_bytes: int) -> bytes:
     return result
 
 
-def _http_json(url: str, *, timeout: float = 20) -> Any | None:
+def _http_json(url: str, *, timeout: float = 20, fresh: bool = False) -> Any | None:
+    # Concurrent requests for a URL share the result, except for checks that
+    # authorize changes. Locks are bounded and not held by other providers.
+    lock = _FETCH_LOCKS[hash(url) % len(_FETCH_LOCKS)]
+    deadline = time.monotonic() + timeout
+    if not lock.acquire(timeout=max(0, timeout)):
+        if fresh:
+            raise OfferUnavailable(_TRANSPORT_ERROR)
+        return None
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if fresh:
+                raise OfferUnavailable(_TRANSPORT_ERROR)
+            return None
+        return _fetch_json(url, timeout=remaining, fresh=fresh)
+    finally:
+        lock.release()
+
+
+def _fetch_json(url: str, *, timeout: float, fresh: bool) -> Any | None:
     import urllib.error
     import urllib.request
 
     cached, cached_value = _HTTP_JSON_CACHE.get(url)
-    if cached:
+    if cached and not fresh:
         return copy.deepcopy(cached_value)
 
     request = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA})
     acquired = _NETWORK_LIMIT.acquire(timeout=max(0.05, float(timeout)))
     if not acquired:
+        if fresh:
+            raise OfferUnavailable(_TRANSPORT_ERROR)
         _HTTP_JSON_CACHE.put(
             url,
             None,
@@ -597,7 +636,10 @@ def _http_json(url: str, *, timeout: float = 20) -> Any | None:
         )
         return None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        host = urllib.parse.urlsplit(url).hostname
+        if host not in (public_http.ITUNES, "ipafilezone.com"):
+            raise ValueError("unexpected catalog")
+        with public_http.open_public(request, timeout=timeout, hosts=(host,)) as response:
             media_type = _response_media_type(response)
             if media_type and not (
                 media_type.endswith("+json")
@@ -610,11 +652,8 @@ def _http_json(url: str, *, timeout: float = 20) -> Any | None:
                 }
             ):
                 raise ValueError(f"unexpected JSON content type: {media_type}")
-            raw = _read_bounded_response(
-                response,
-                max_bytes=_NETWORK_JSON_LIMIT,
-            )
-            payload = parse_json_output(raw.decode("utf-8-sig"))
+            raw = public_http.read_limited(response, _NETWORK_JSON_LIMIT)
+            payload = public_http.parse_json(raw)
             if not isinstance(payload, Mapping):
                 raise ValueError("JSON response root is not an object")
     except (
@@ -624,7 +663,11 @@ def _http_json(url: str, *, timeout: float = 20) -> Any | None:
         UnicodeDecodeError,
         OSError,
         ValueError,
-    ):
+    ) as exc:
+        if fresh:
+            if isinstance(exc, public_http.RateLimited) or getattr(exc, "code", None) in (429, 503):
+                raise OfferUnavailable(_RATE_LIMITED) from None
+            raise OfferUnavailable(_INVALID_OFFER if isinstance(exc, ValueError) else _TRANSPORT_ERROR) from None
         _HTTP_JSON_CACHE.put(
             url,
             None,
@@ -843,63 +886,61 @@ def lookup_itunes_app_by_store_id(
     return None
 
 
+def _offer(row: Mapping, sid: str, country: str) -> dict[str, object] | None:
+    try:
+        bundle = validate_bundle_id(row.get("bundleId") or "")
+    except (IpaError, TypeError, AttributeError):
+        return None
+    return {
+        "storeId": sid,
+        "bundleId": bundle,
+        "name": _clean_text(row.get("trackName"), sid),
+        "artist": _clean_text(row.get("artistName") or row.get("sellerName"), ""),
+        "price": public_http.price(row.get("price")),
+        "currency": str(row.get("currency") or ""),
+        "country": country,
+    }
+
+
 def lookup_itunes_offer(
     store_id: str,
     *,
-    countries: tuple[str, ...] = _ITUNES_SEARCH_COUNTRIES,
+    countries: tuple[str, ...],
+    explain: bool = False,
 ) -> dict[str, object] | None:
-    """Public iTunes lookup with the price, for the license gate.
-
-    Returns ``storeId``, ``bundleId``, ``name``, ``artist``, ``price``
-    (float or ``None`` when Apple gave none), ``currency`` and ``country`` —
-    the first storefront in ``countries`` that knows the app. No ipatool,
-    no Apple ID. ``None`` when no storefront lists it (delisted apps).
-    """
-
-    import urllib.parse
-
-    resolved = _store_id_from_value(store_id)
-    if not resolved:
+    """A license check requires a fresh, unique product from one storefront."""
+    try:
+        return _verified_offer(store_id, countries)
+    except OfferUnavailable:
+        if explain:
+            raise
         return None
-    deadline = time.monotonic() + _LOOKUP_DEADLINE_SECONDS
-    for country in countries:
-        remaining = _remaining(deadline, cap=8.0)
-        if remaining <= 0:
-            break
-        params: dict[str, str] = {"id": resolved}
-        if country:
-            params["country"] = country
-        payload = _http_json(
-            "https://itunes.apple.com/lookup?" + urllib.parse.urlencode(params),
-            timeout=max(0.1, remaining),
-        )
-        if not isinstance(payload, Mapping):
-            continue
-        results = payload.get("results")
-        if not isinstance(results, list):
-            continue
-        for row in results:
-            if not isinstance(row, Mapping):
-                continue
-            if _store_id_from_value(row.get("trackId")) != resolved:
-                continue
-            raw_price = row.get("price")
-            price: float | None
-            if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool):
-                price = float(raw_price)
-            else:
-                price = None
-            bundle_id = row.get("bundleId")
-            return {
-                "storeId": resolved,
-                "bundleId": bundle_id if isinstance(bundle_id, str) else "",
-                "name": _clean_text(row.get("trackName"), resolved),
-                "artist": _clean_text(row.get("artistName") or row.get("sellerName"), ""),
-                "price": price,
-                "currency": str(row.get("currency") or ""),
-                "country": country,
-            }
-    return None
+
+
+def _verified_offer(store_id: str, countries: tuple[str, ...]) -> dict[str, object]:
+    resolved = _store_id_from_value(store_id)
+    if not resolved or len(countries) != 1 or not re.fullmatch("[A-Za-z]{2}", countries[0]):
+        raise OfferUnavailable(_INVALID_OFFER)
+    country = countries[0].lower()
+    query = urllib.parse.urlencode({"id": resolved, "country": country})
+    data = _http_json("https://itunes.apple.com/lookup?" + query, timeout=8, fresh=True)
+    try:
+        rows = public_http.result_rows(data)
+    except ValueError:
+        raise OfferUnavailable(_INVALID_OFFER) from None
+    if "resultCount" not in data or len(rows) > 1:
+        raise OfferUnavailable(_INVALID_OFFER)
+    if not rows:
+        raise OfferUnavailable(_NO_OFFER)
+    row = rows[0]
+    if (type(row.get("trackId")) is not int or _store_id_from_value(row["trackId"]) != resolved
+            or row.get("wrapperType") != "software" or row.get("kind") not in ("software", "iPadSoftware")
+            or not re.fullmatch("[A-Z]{3}", str(row.get("currency", "")))):
+        raise OfferUnavailable(_INVALID_OFFER)
+    result = _offer(row, resolved, country)
+    if not result or result["price"] is None:
+        raise OfferUnavailable(_INVALID_OFFER)
+    return result
 
 
 def lookup_itunes_offers(
@@ -922,7 +963,7 @@ def lookup_itunes_offers(
         wanted.append(resolved)
     out: dict[str, dict[str, object] | None] = {sid: None for sid in wanted}
     country = (country or "").strip().lower()
-    if not country or not wanted:
+    if not re.fullmatch("[a-z]{2}", country) or not wanted:
         return out
     for start in range(0, len(wanted), 50):
         chunk = wanted[start:start + 50]
@@ -931,33 +972,19 @@ def lookup_itunes_offers(
             + urllib.parse.urlencode({"id": ",".join(chunk), "country": country}),
             timeout=8,
         )
-        if not isinstance(payload, Mapping):
+        try:
+            results = public_http.result_rows(payload)
+        except ValueError:
             continue
-        results = payload.get("results")
-        if not isinstance(results, list):
-            continue
+        received: set[str] = set()
         for row in results:
             if not isinstance(row, Mapping):
                 continue
             resolved = _store_id_from_value(row.get("trackId"))
-            if resolved not in out:
+            if resolved not in chunk:
                 continue
-            raw_price = row.get("price")
-            price: float | None
-            if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool):
-                price = float(raw_price)
-            else:
-                price = None
-            bundle_id = row.get("bundleId")
-            out[resolved] = {
-                "storeId": resolved,
-                "bundleId": bundle_id if isinstance(bundle_id, str) else "",
-                "name": _clean_text(row.get("trackName"), resolved),
-                "artist": _clean_text(row.get("artistName") or row.get("sellerName"), ""),
-                "price": price,
-                "currency": str(row.get("currency") or ""),
-                "country": country,
-            }
+            out[resolved] = None if resolved in received else _offer(row, resolved, country)
+            received.add(resolved)
     return out
 
 
@@ -1132,13 +1159,16 @@ def search_app_catalogs(term: str, *, limit: int = 10) -> list[dict[str, str]]:
         return [_direct_store_id_result(store_id)][:limit]
 
     deadline = time.monotonic() + _CATALOG_SEARCH_DEADLINE_SECONDS
-    variants = _search_query_variants(query)
+    # Do not disclose search terms to other operators without explicit opt-in.
+    external = os.environ.get("APPRESTORE_EXTERNAL_SEARCH") == "1"
+    variants = _search_query_variants(query) if external else [query]
     per_source = max(limit, min(20, limit * 2))
     rows: list[dict[str, str]] = []
     source_tasks: list[tuple[str, str]] = []
     for variant in variants:
         source_tasks.append(("itunes", variant))
-        source_tasks.append(("ipafilezone", variant))
+        if external:
+            source_tasks.append(("ipafilezone", variant))
 
     def _search_source(task: tuple[str, str]) -> list[dict[str, str]]:
         source, variant = task
@@ -1176,7 +1206,7 @@ def search_app_catalogs(term: str, *, limit: int = 10) -> list[dict[str, str]]:
         if "hint" in (row.get("source") or "").split("+"):
             strong_before_web = True
             break
-    if not strong_before_web and _remaining(deadline) > 1.0:
+    if external and not strong_before_web and _remaining(deadline) > 1.0:
         import sys
 
         from .web_discovery import search_web_app_store_ids_safe
@@ -1216,7 +1246,7 @@ def search_app_catalogs(term: str, *, limit: int = 10) -> list[dict[str, str]]:
     # Fill bundle IDs for archive-only hits while the listing still resolves.
     lookup_targets = [
         (index, app["storeId"])
-        for index, app in enumerate(apps[: max(limit * 2, limit)])
+        for index, app in enumerate(apps[: min(limit, 3)])
         if not app.get("bundleId")
     ]
     lookup_results = _ordered_parallel_map(
@@ -1302,6 +1332,47 @@ def _safe_int(value: object) -> int:
         return 0
 
 
+_ACTIVE_INSTALL_STATES = frozenset(
+    {
+        "download",
+        "downloadpending",
+        "downloadqueued",
+        "downloading",
+        "downloadinprogress",
+        "install",
+        "installpending",
+        "installqueued",
+        "installing",
+        "installationinprogress",
+        "installinprogress",
+        "pendingdownload",
+        "pendinginstall",
+        "progress",
+        "queued",
+        "waiting",
+        "waitingfordownload",
+        "waitingforinstall",
+    }
+)
+
+
+def installation_in_progress(info: Mapping[str, Any]) -> bool:
+    semantic_states = {
+        re.sub(r"[^a-z0-9]+", "", str(info.get(key) or "").casefold())
+        for key in (
+            "DownloadState",
+            "InstallState",
+            "ApplicationState",
+            "PlaceholderState",
+        )
+    }
+    return (
+        info.get("IsInstalling") is True
+        or info.get("IsDownloading") is True
+        or bool(semantic_states & _ACTIVE_INSTALL_STATES)
+    )
+
+
 def _is_placeholder(info: Mapping[str, Any]) -> bool:
     if info.get("IsPlaceholder") is True or info.get("IsDemotedApp") is True:
         return True
@@ -1361,14 +1432,12 @@ def parse_offloaded_apps(
     local_ipas: list[IpaMetadata],
     imazing_catalog: Mapping[str, str] | None = None,
 ) -> list[OffloadedApp]:
-    local_by_bundle: dict[str, Path] = {}
-    for ipa in local_ipas:
-        local_by_bundle.setdefault(ipa.bundle_id, ipa.path)
+    local_by_bundle = {ipa.bundle_id: ipa for ipa in local_ipas}
 
     imazing_catalog = imazing_catalog or {}
     apps: list[OffloadedApp] = []
     for bundle_id, info in _app_records(payload):
-        if not _is_placeholder(info):
+        if not _is_placeholder(info) or installation_in_progress(info):
             continue
 
         enriched = enrich_app_record(info)
@@ -1381,20 +1450,22 @@ def parse_offloaded_apps(
             store_id = _store_id_from_value(imazing_catalog.get(bundle_id))
             store_match = "exact-imazing" if store_id else "none"
 
+        version = _clean_text(
+            enriched.get("CFBundleShortVersionString") or enriched.get("CFBundleVersion"), "?",
+        )
+        local = local_by_bundle.get(bundle_id)
+        if local and version not in ("?", local.version):
+            local = None
         apps.append(
             OffloadedApp(
                 bundle_id=bundle_id,
                 name=_clean_text(device_display_name(enriched), bundle_id),
-                version=_clean_text(
-                    enriched.get("CFBundleShortVersionString")
-                    or enriched.get("CFBundleVersion"),
-                    "?",
-                ),
+                version=version,
                 static_size=_safe_int(enriched.get("StaticDiskUsage")),
                 dynamic_size=_safe_int(enriched.get("DynamicDiskUsage")),
                 store_id=store_id,
                 store_match=store_match,
-                local_ipa=local_by_bundle.get(bundle_id),
+                local_ipa=local.path if local else None,
             )
         )
 
@@ -1416,7 +1487,7 @@ def parse_installed_apps(
     imazing_catalog = imazing_catalog or {}
     apps: list[InstalledApp] = []
     for bundle_id, info in _app_records(payload):
-        if _is_placeholder(info):
+        if _is_placeholder(info) or installation_in_progress(info):
             continue
         application_type = str(info.get("ApplicationType") or "")
         if application_type and application_type.casefold() != "user":

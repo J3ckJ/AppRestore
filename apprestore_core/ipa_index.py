@@ -219,6 +219,8 @@ class IpaIndex:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
     ) -> None:
+        self._original_path = Path(database).expanduser().absolute()
+        self._check_index_path()
         self.path = Path(normalize_ipa_path(database))
         self.busy_timeout_ms = _bounded_integer(
             busy_timeout_ms,
@@ -235,9 +237,17 @@ class IpaIndex:
         self._state_lock = threading.Lock()
         self._closed = False
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.is_symlink():
-            raise IpaIndexError(f"refusing to open an index symlink: {self.path}")
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Set permissions only on a new DB. Existing paths are inspected,
+        # never chmod'ed after the SQLite handle has been closed.
+        try:
+            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            self._check_index_path()
+        except OSError as exc:
+            raise IpaIndexError("could not create the IPA index") from exc
+        else:
+            os.close(descriptor)
         self._initialize()
 
     def __enter__(self) -> IpaIndex:
@@ -258,7 +268,25 @@ class IpaIndex:
             if self._closed:
                 raise IpaIndexClosedError("IPA index is closed")
 
+    def _check_index_path(self) -> None:
+        original = self._original_path
+        for candidate in (original.parent, original, *(original.with_name(original.name + suffix)
+                                                    for suffix in ("-wal", "-shm", "-journal"))):
+            try:
+                st = candidate.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise IpaIndexError("cannot inspect index path") from exc
+            if stat_module.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+                raise IpaIndexError("refusing to open an index symlink or reparse point")
+            if candidate != original.parent and (
+                not stat_module.S_ISREG(st.st_mode) or st.st_nlink != 1
+            ):
+                raise IpaIndexError("invalid index file")
+
     def _connect(self) -> sqlite3.Connection:
+        self._check_index_path()
         connection = sqlite3.connect(
             self.path,
             timeout=self.busy_timeout_ms / 1_000,
@@ -415,11 +443,6 @@ class IpaIndex:
                     if connection.in_transaction:
                         connection.rollback()
                     connection.close()
-        if os.name != "nt":
-            try:
-                os.chmod(self.path, stat_module.S_IRUSR | stat_module.S_IWUSR)
-            except OSError:
-                pass
 
     @staticmethod
     def _prepare_records(

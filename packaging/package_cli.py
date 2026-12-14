@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 
-from fetch_ipatool import IPATOOL_VERSION, current_asset, install_archive, install_license  # noqa: E402
+from fetch_ipatool import IPATOOL_BUILD, current_asset, install_archive, install_license  # noqa: E402
 
 FOLDER = "AppRestore-CLI"
 REQUIRED_DOCTOR = ("Python runtime", "pymobiledevice3", "ipatool", "AppRestore runtime")
@@ -46,7 +46,8 @@ Python устанавливать не нужно: всё нужное лежи�
 
 Команды: `apprestore doctor`, `apprestore devices`, `apprestore restore` и
 другие — `apprestore --help`. Без аргументов открывается меню.
-Пароль Apple ID и код 2FA вводятся только в самом ipatool.
+Новый вход в Apple ID пока не рекомендуется. Для установки своего IPA вход не нужен.
+IPA может содержать email и лицензию. Не передавайте его третьим лицам.
 {extra}"""
 
 
@@ -107,8 +108,8 @@ def verify(folder: Path, expected_version: str) -> str:
         raise SystemExit(f"built version {version!r} != expected {expected_version!r}")
 
     result = run([str(tool), "--version"], capture_output=True, text=True, timeout=120)
-    if result.returncode != 0 or IPATOOL_VERSION not in result.stdout:
-        raise SystemExit(f"bundled ipatool is not {IPATOOL_VERSION}: {result.stdout} {result.stderr}")
+    if result.returncode != 0 or result.stdout.strip() != f'ipatool version {IPATOOL_BUILD}':
+        raise SystemExit(f"bundled ipatool is not {IPATOOL_BUILD}: {result.stdout} {result.stderr}")
 
     result = run([str(exe), "--json", "doctor"], capture_output=True, text=True, timeout=300)
     print(result.stdout)
@@ -117,7 +118,8 @@ def verify(folder: Path, expected_version: str) -> str:
     if failed:
         raise SystemExit(f"doctor checks failed: {failed}")
     detail = str(checks["ipatool"]["detail"])
-    if folder.name not in detail or IPATOOL_VERSION not in detail:
+    # Doctor redacts paths. The frozen resolver only accepts the adjacent helper.
+    if IPATOOL_BUILD not in detail:
         raise SystemExit(f"doctor does not use the bundled ipatool: {detail}")
 
     result = run(
@@ -147,7 +149,7 @@ def write_readme(folder: Path, version: str) -> None:
         )
         extra = "\nСборка подписана ad-hoc, поэтому сначала снимите карантин командой выше.\n"
     (folder / "README.txt").write_text(
-        README.format(version=version, label=label, ipatool=IPATOOL_VERSION, run=run_hint, extra=extra),
+        README.format(version=version, label=label, ipatool=IPATOOL_BUILD, run=run_hint, extra=extra),
         encoding="utf-8",
     )
 

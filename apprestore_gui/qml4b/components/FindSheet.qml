@@ -103,12 +103,25 @@ Item {
             Timer { id: debounce; interval: 250; onTriggered: root.f.search(input.text) }
         }
 
+        T {
+            id: privacy
+            x: sbox.x
+            y: sbox.y + sbox.height + 6
+            width: sbox.width
+            token: "status"
+            color: Theme.ink2
+            wrapMode: Text.WordWrap
+            text: ui.settings.archive
+                ? "Запросы по мере ввода отправляются Apple. Если совпадений нет, ищем также в Internet Archive."
+                : "Запросы по мере ввода отправляются Apple. Не вводите личные данные."
+        }
+
         // -- banner: no internet (no host answered) / not signed in («Войти») ----------
         Rectangle {
             id: banner
             objectName: "findBanner"
             x: sbox.x
-            y: sbox.y + sbox.height + 12
+            y: privacy.y + privacy.height + 12
             width: sbox.width
             visible: (root.b.text || "") !== ""
             height: visible ? Math.max(bannerText.implicitHeight, bannerLink.implicitHeight) + 22 : 0
@@ -154,7 +167,7 @@ Item {
             id: list
             objectName: "findList"
             x: Theme.listPadX
-            y: (banner.visible ? banner.y + banner.height : sbox.y + sbox.height) + 12
+            y: (banner.visible ? banner.y + banner.height : privacy.y + privacy.height) + 12
             width: parent.width - 2 * Theme.listPadX
             height: sheet.height - y - 16
             clip: true

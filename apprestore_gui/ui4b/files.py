@@ -10,6 +10,7 @@ legally: the files are the user's own. Pure view functions, tested without Qt.
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -27,8 +28,9 @@ EMPTY = "На этом компьютере пока нет файлов IPA. И
 EXPORT_EMPTY = "Подключите телефон кабелем: здесь появятся приложения, копию которых можно сохранить."
 EXPORT_HINT = (
     "IPA скачивается из App Store по списку приложений телефона. "
-    "Нужен доступ к приложению на вашем Apple ID. Версия может отличаться от установленной; "
-    "данные приложения с телефона не копируются."
+    "Используем только уже полученные лицензии. Версия может отличаться от установленной, "
+    "данные приложения с телефона не копируются. "
+    "В IPA может быть адрес электронной почты вашего Apple ID. Не передавайте файл другим людям."
 )
 
 
@@ -50,7 +52,14 @@ def library_rows(rows: Iterable[Mapping[str, object]]) -> list[dict[str, str]]:
             continue
         detail = str(r.get("detail") or "")
         version = "" if detail == Path(path).name else detail
-        meta = " · ".join(x for x in (version, _size(path)) if x)
+        try:
+            modified = datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%d.%m.%Y")
+            folder = Path(path).parent.name
+            source = "Загрузки" if Path(path).is_relative_to(Path.home() / "Downloads") else folder
+        except (OSError, ValueError, OverflowError):
+            modified = source = ""
+        details = (version, _size(path), source, modified, str(r.get("bundleId") or ""))
+        meta = " · ".join(x for x in details if x)
         out.append({
             "key": path,
             "path": path,

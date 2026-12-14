@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +89,8 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from apprestore_core.command import SECRET_ENV_NAMES
     from apprestore_gui import auth_pty
 
+    for name in ("HOME", "USERPROFILE", "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
     record = tmp_path / "spawned.jsonl"
     tool = tmp_path / "ipatool"
     tool.write_text(
@@ -125,16 +128,6 @@ def _no_secrets(rows: list[dict], *secrets: str) -> None:
         if "login" in row["argv"]:
             assert "--non-interactive" not in row["argv"]
             assert "--password" not in row["argv"] and "--auth-code" not in row["argv"]
-
-
-def _wait(qapp, cond, timeout: float = 20.0) -> None:
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        qapp.processEvents()
-        if cond():
-            return
-        time.sleep(0.02)
-    raise AssertionError("timed out")
 
 
 def test_login_argv_has_no_email_password_or_non_interactive() -> None:
@@ -268,7 +261,22 @@ def _session(qapp, monkeypatch, tmp_path: Path):
     monkeypatch.setattr(qs, "keychain_has_saved_account", lambda: True)  # wrong code → still «out»
     monkeypatch.setattr(qs, "remember_binding", lambda *_a: None)
     s = qs.QuickSession()
-    s._refresh_auth = lambda: None  # the follow-up auth-info probe is not under test here
+    s.service.keychain_ready = lambda: True
+    s.service.core.tools.ipatool_auth_info = lambda: {"email": EMAIL, "success": True}
+    s._purchases.start = lambda: None
+    s._session_checker.start = lambda: None
+    # Wait through the end of the worker, including marker/cache writes.
+    # HOME and the fake ipatool must stay patched until it releases the lock.
+    refresh = s._refresh_auth
+    s.refresh_finished = threading.Event()
+
+    def refresh_and_signal():
+        try:
+            refresh()
+        finally:
+            s.refresh_finished.set()
+
+    s._refresh_auth = refresh_and_signal
     return s
 
 
@@ -293,7 +301,8 @@ def test_4b_session_need_code_then_signed_in_one_spawn_one_code(qapp, fake, monk
     v = signin_view(open_=True, phase=s.authPhase, status=s._auth_status, email=EMAIL, relogin=False)
     assert v["code"] and v["busy"] and v["go"] == "Проверяем…"
     s.submitCode(GOOD)  # Enter again while checking: ignored
-    _wait(qapp, lambda: s._auth_job is None)
+    _wait(qapp, s.refresh_finished.is_set)
+    assert s._auth_job is None
     assert sent == [("code", "xxxxxx")]
     assert s.signedIn and s.authPhase == "in"
     rows = fake.spawned()
@@ -331,7 +340,8 @@ def test_4b_old_code_back_to_password_form_no_relaunch(qapp, fake, monkeypatch, 
     s.login(EMAIL, PASSWORD)
     _wait(qapp, lambda: s.authPhase == "need_code")
     s.submitCode(GOOD)
-    _wait(qapp, lambda: s._auth_job is None)
+    _wait(qapp, s.refresh_finished.is_set)
+    assert s._auth_job is None
     assert s.signedIn
     rows = fake.spawned()
     assert len(_logins(rows)) == 2

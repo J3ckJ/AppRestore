@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from apprestore_core.service import DownloadLicenseMissing
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6.QtQuick")
 
@@ -123,6 +125,7 @@ def begin_picker_restore(controller) -> None:
 
     controller.primaryAction()
     assert controller.pickerOpen
+    controller.selectAll()
     controller.restoreSelected()
 
 
@@ -156,6 +159,7 @@ def test_unknown_free_space_does_not_block(qapp) -> None:
     source._space = DeviceSpace()
     controller = Restore4b(source)
     controller.openPicker()
+    controller.selectAll()
     assert controller.footer["free"] == "свободное место не удалось проверить"
     assert controller.footer["goEnabled"]
     assert controller.pickerSubtitle.endswith("свободное место не удалось проверить")
@@ -201,7 +205,7 @@ class FakeSession:
     def restore(self, keys):
         self.calls.append(("restore", list(keys)))
 
-    def installStore(self, store_id):
+    def installStore(self, store_id, **kwargs):
         self.calls.append(("installStore", store_id))
 
     def installSaved(self, path):
@@ -328,20 +332,75 @@ def test_store_mismatch_screen_buttons(qapp) -> None:
 # -- согласие на лицензии ---------------------------------------------------
 
 
-def test_license_run_starts_without_the_sheet(qapp, tmp_path) -> None:
+def test_license_run_waits_for_consent_and_names_every_app(qapp, tmp_path) -> None:
     source = FakeSource("consent")
     source.journal = tmp_path / "licenses_acquired.jsonl"
     controller = Restore4b(source)
     begin_picker_restore(controller)
-    wait(qapp, lambda: bool(controller.flow.queue.entries))
-    assert not controller.consent.get("open")
-    labels = [entry.item.label for entry in controller.flow.queue.entries]
-    assert labels[-2:] == ["Сбер", "Т-Банк"]
+    wait(qapp, lambda: controller.consent["open"])
+    assert not controller.flow.queue.entries and not source.calls
+    assert controller.consent["k"] == 2
+    assert source.account_email not in repr(controller.consent)
+    assert all(i.store_id in controller.consent["names"] for i in source.items()[:2])
     engine, icons, warnings = open_window(qapp, controller)
     window = engine.rootObjects()[0]
-    assert window.findChild(QQuickItem, "consentSheet") is None
-    assert warnings == []
+    sheet = window.findChild(QQuickItem, "consentSheet")
+    assert sheet is not None
+    assert sheet.findChild(QQuickItem, "consentGo").isEnabled()
+    assert not warnings
+    controller.consentContinue()
+    wait(qapp, lambda: bool(controller.flow.queue.entries))
+    assert not controller.consent.get("open")
+    entries = controller.flow.queue.entries
+    assert [e.item.label for e in entries if e.item.license_allowed] == ["Сбер", "Т-Банк"]
+    window.close()
     del window, engine, icons
+
+
+@pytest.mark.parametrize("decision", ["cancel", "owned", "changed", "signed_out"])
+def test_no_purchase_without_confirmed_profile(qapp, tmp_path, decision):
+    source, journal, bought, notes = _gated_source(tmp_path)
+    controller = Restore4b(source)
+    begin_picker_restore(controller)
+    wait(qapp, lambda: controller.consent["open"])
+    if decision == "cancel":
+        controller.consentCancel()
+    elif decision == "owned":
+        controller.consentOwnedOnly()
+        assert controller.flow.queue.finished
+        assert all(not e.item.license_allowed for e in controller.flow.queue.entries)
+    else:
+        if decision == "signed_out":
+            source.signed_in = False
+        else:
+            source.account_email = "another@example.invalid"
+        source.changed.emit()
+        controller.consentContinue()
+    assert not bought and not notes and not journal.exists()
+    assert not controller.consent["open"]
+    if decision != "owned":
+        assert not source.calls
+
+
+def test_close_picker_invalidates_pending_check(qapp, tmp_path):
+    import threading
+
+    entered, finish = threading.Event(), threading.Event()
+    source, journal, bought, _ = _gated_source(tmp_path)
+    controller = Restore4b(source)
+    def slow_space():
+        entered.set()
+        finish.wait(5)
+        return source.space()
+    source.fresh_space = slow_space
+    begin_picker_restore(controller)
+    assert entered.wait(2)
+    generation = controller._check_generation
+    controller.closePicker()
+    finish.set()
+    controller._start_after_space((generation, source.space(), source.items(), set(), source.prices, (0, 0)))
+    assert not controller.consent["open"] and not controller._checking_space
+    assert not bought and not source.calls and not journal.exists()
 
 
 def test_no_consent_when_everything_is_on_the_account(qapp) -> None:
@@ -366,7 +425,7 @@ def test_picker_offline_folds_groups_and_allows_only_offloaded(qapp) -> None:
     assert nophone and all(r["note"] == "нужен интернет" and r["unverified"] and not r["selectable"] for r in nophone)
     rail = [r["key"] for r in controller.selection.rail_rows()]
     assert "region" not in rail and "removed" not in rail and "nophone" in rail
-    assert controller.footer["goEnabled"] is False  # store apps were marked, none can go offline
+    assert controller.footer["goEnabled"] is False
     assert controller.footer["warnText"] == "Нет интернета: сейчас можно вернуть только сгруженные."
     controller.toggle(nophone[0]["key"])  # not selectable: nothing happens
     off = next(r for r in rows if r["kind"] == "app" and r["group"] == "offloaded")
@@ -383,8 +442,8 @@ def test_picker_offline_folds_groups_and_allows_only_offloaded(qapp) -> None:
     assert not any(c[0] == "install_store" for c in source.calls)
     groups = [r["group"] for r in controller.selection.rows() if r["kind"] == "header"]
     assert "removed" in groups and "nophone" not in groups
-    # marks of store apps come back with the network
-    assert any(i.group == "removed" for i in controller.selection.selected_items())
+    # Reconnecting never selects new apps.
+    assert not any(i.group == "removed" for i in controller.selection.selected_items())
 
 
 def test_session_source_rechecks_read_only_when_network_returns(qapp) -> None:
@@ -428,7 +487,8 @@ def test_signin_view_states() -> None:
     assert c["code"] and c["codeHint"].startswith("Код не пришёл? На iPhone") and "снова" not in c["go"]
     k = signin_view(open_=True, phase="locked", status="", email="m", relogin=False, keychain=True)
     assert k["keychain"] and k["title"] == "Открыть связку ключей" and k["go"] == "Открыть"
-    assert "не пароль Apple ID" in k["sub"] and "stdin" in k["fine"]
+    assert "не пароль Apple ID" in k["sub"] and "в памяти" in k["fine"]
+    assert "блокировке аккаунта" in v["fine"] and "токен" in v["fine"].lower()
     assert code_digits("482 913") == code_digits("482-913") == "482913"
     assert code_digits("1234567") == "123456"
 
@@ -505,6 +565,7 @@ def test_ipa_link_installs_only_a_local_file(qapp) -> None:
     controller.filesPick()
     assert asked == [True]
     controller.installIpaFile("file:///tmp/Example.ipa")
+    wait(qapp, lambda: bool(source.calls))
     assert ("install_ipa", "/tmp/Example.ipa") in source.calls
     controller.link("Журнал")
     assert controller.journal["open"]
@@ -576,23 +637,29 @@ def _gated_source(tmp_path, scenario="consent", paid=()):
         def account_country(self):
             return "us"
 
+        def ipatool_auth_info(self):
+            return {"email": source.account_email, "countryCode": "us"}
+
         def purchase_license(self, store_id, grant=None):
+            from apprestore_core.purchase_grant import require_grant
+            require_grant(grant, store_id)
             bought.append(store_id)
             owned.add(store_id)
+            return {"success": True}
 
     def attempt(sid):
         def run():
             if sid not in owned:
-                raise RuntimeError("license is required")
+                raise DownloadLicenseMissing("license is required")
             return "ok"
         return run
 
-    def install_store(sid):
+    def install_store(sid, *, acquire=False, expected_account="", **kwargs):
         source.calls.append(("install_store", sid))
         try:
             run_with_free_license(
-                sid, attempt(sid), tools=Tools(), journal=journal, notify=lambda t: (notes.append(t), source.progress.emit(-1, t)),
-                lookup=lambda s, c: {"price": source.prices.get(s, 9.99), "bundleId": "b", "country": c[0]},
+                sid, attempt(sid), tools=Tools(), acquire=acquire, expected_account=expected_account, journal=journal, notify=lambda t: (notes.append(t), source.progress.emit(-1, t)),
+                lookup=lambda s, c: {"storeId": s, "price": source.prices.get(s, 9.99), "bundleId": "b", "country": c[0]},
             )
         except Exception as exc:  # noqa: BLE001
             source.installSettled.emit(sid, False, str(exc))
@@ -610,11 +677,14 @@ def _run_restore(qapp, tmp_path):
     controller = Restore4b(source)
     before = read_counts(journal)
     begin_picker_restore(controller)
+    wait(qapp, lambda: controller.consent["open"])
+    assert not bought
+    controller.consentContinue()
     wait(qapp, lambda: controller.flow.queue.finished)
     return controller, source, journal, bought, notes, before, read_counts(journal)
 
 
-def test_smoke13_sheet_does_not_block_the_free_license(qapp, tmp_path) -> None:
+def test_smoke13_confirmed_sheet_allows_free_license(qapp, tmp_path) -> None:
     controller, source, journal, bought, notes, before, after = _run_restore(qapp, tmp_path)
     assert not controller.consent.get("open")
     assert len(bought) == 2 and after[0] - before[0] == 2
@@ -638,6 +708,9 @@ def test_smoke14_paid_never_enters_k_or_purchase(qapp, tmp_path) -> None:
     source, journal, bought, notes = _gated_source(tmp_path, paid=(paid_id,))
     controller = Restore4b(source)
     begin_picker_restore(controller)
+    wait(qapp, lambda: controller.consent["open"])
+    assert not bought
+    controller.consentContinue()
     wait(qapp, lambda: controller.flow.queue.finished)
     assert not controller.consent.get("open")
     assert paid_id not in bought and ("install_store", paid_id) not in source.calls
@@ -757,8 +830,8 @@ def test_unpatched_ipatool_no_consent_owned_go_marked_listed(qapp, tmp_path) -> 
     home = controller.home
     assert home["state"] == "needs_component" and home["number"] == 4 and home["cta"] == "Выбрать и вернуть"
     assert home["fine"] == QUIET_LINE and HOWTO_LINK in home["fine"]
-    assert home["links"] == ["Восстановить из истории", DETAILS_LINK]
-    assert "удалены из App Store" in home["lead"] and "уже на вашем Apple ID" in home["lead"]
+    assert home["links"] == ["Восстановить из истории", DETAILS_LINK, "Найти другое приложение"]
+    assert "пока нельзя вернуть" in home["lead"] and "уже на вашем Apple ID" in home["lead"]
     assert "ipatool" not in home["fine"] + home["lead"]  # technical words only behind «Подробнее»
     controller.link(DETAILS_LINK)
     assert "0001" in controller.home["fine"] and "ipatool" in controller.home["fine"]
@@ -785,7 +858,7 @@ def test_unpatched_gate_refuses_even_if_called_directly(qapp, tmp_path) -> None:
     settled = []
     source.installSettled.connect(lambda sid, ok, text: settled.append((sid, ok, text)))
     sid = removed_items()[0].store_id
-    source.install_store(sid)
+    source.install_store(sid, acquire=True)
     assert settled and settled[0][:2] == (sid, False) and NEEDS_PATCHED_IPATOOL_TEXT in settled[0][2]
     assert bought == [] and not journal.exists()
 
@@ -883,7 +956,7 @@ def test_apple_id_link_opens_account_sheet_and_signs_out_after_confirm(qapp) -> 
     controller.askSignOut()
     a = controller.account
     assert a["confirm"] and a["confirmTitle"] == "Выйти из Apple ID?"
-    assert a["confirmText"] == "Приложения на iPhone останутся. Чтобы вернуть новые, нужно будет войти снова."
+    assert "привязки устройств" in a["confirmText"] and "файлы IPA" in a["confirmText"]
     controller.cancelSignOut()
     assert controller.account["open"] and not controller.account["confirm"]
     assert ("sign_out", None) not in source.calls
@@ -957,6 +1030,8 @@ def test_history_store_id_starts_the_usual_restore(qapp) -> None:
     source.purchase_rows = lambda: [{"trackId": "492224193", "name": "СберБанк"}]
     controller = Restore4b(source, onboarded=True)
     controller.openHistory()
+    assert controller.historyTarget("https://apps.apple.com/app/id492224193") == "ID 492224193 · СберБанк"
+    assert controller.historyTarget("https://example.org/app/id492224193") == ""
     controller.restoreByStoreId("не id")
     assert controller.history["open"] is True
     assert controller.history["idNote"]
@@ -982,3 +1057,166 @@ def test_history_sheet_lists_purchases(qapp) -> None:
     qapp.processEvents()
     assert warnings == []
 
+
+
+def test_paid_only_selection_explains_why_nothing_started(qapp, tmp_path):
+    from apprestore_gui.ui4b.fake_data import removed_items
+
+    paid = removed_items()[0]
+    source, journal, bought, _ = _gated_source(tmp_path, paid=(paid.store_id,))
+    controller = Restore4b(source)
+    controller._start([paid])
+    wait(qapp, lambda: controller.consent["open"])
+    assert controller.consent["infoOnly"] and not controller.consent["canAcquire"]
+    assert paid.store_id in controller.consent["names"]
+    controller.consentContinue()
+    controller.consentCancel()
+    assert not controller.consent["open"] and not controller.flow.queue.entries
+    assert not bought and not source.calls and not journal.exists()
+
+
+def _click_visible_label(window, name):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    def labels(item):
+        if item.isVisible():
+            if item.property("text"):
+                yield item
+            for child in item.childItems():
+                yield from labels(child)
+
+    target = next(item for item in labels(window.contentItem()) if item.property("text") == name)
+    center = target.mapToScene(QPointF(target.width() / 2, target.height() / 2)).toPoint()
+    QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
+
+
+def test_home_find_opens_by_click_without_archive_opt_in(qapp) -> None:
+    from PySide6.QtTest import QTest
+
+    source = FakeSource("missing")
+    controller = Restore4b(source, find_options={"spawn": lambda run: run()})
+    engine, _icons, warnings = open_window(qapp, controller)
+    window = engine.rootObjects()[0]
+    try:
+        QTest.qWait(50)
+        _click_visible_label(window, "Найти другое приложение")
+        wait(qapp, lambda: window.findChild(QQuickItem, "findInput") is not None)
+        assert controller.finder.open and not controller.settings["archive"]
+        assert not warnings
+    finally:
+        window.close()
+        del window, engine
+        qapp.processEvents()
+
+
+def test_onboarding_waits_for_scan_on_connected_device(qapp) -> None:
+    src = FakeSource("empty")
+    src.connected = src.signed_in = False
+    controller = Restore4b(src, onboarded=False)
+    assert controller.onboardingStep == 1
+    controller.onboardingStart()
+    assert controller.onboardingStep == 2
+    src.connected = True
+    src.changed.emit()
+    assert controller.onboardingStep == 3 and not controller.scan.done
+    src._scan = (1, 100, False)
+    src.signed_in = True
+    src.changed.emit()
+    assert controller.onboardingStep == 4 and controller.scan.checked == 1 and not controller.scan.done
+    src._scan = (100, 100, True)
+    src.changed.emit()
+    assert controller.onboardingStep == 0 and controller.scan.done
+
+
+def test_account_switch_forgets_marks_and_apple_rejections(qapp) -> None:
+    src = FakeSource("missing")
+    controller = Restore4b(src)
+    item = controller.selection.items[0]
+    controller.flow.interrupt_for_apple_rejected(item.store_id, item)
+    controller.selectAll()
+    assert controller.flow.apple_rejected and controller.selection.selected_items()
+    src.account_email = "other@example.invalid"
+    src.changed.emit()
+    assert not controller.flow.apple_rejected
+    assert not controller.selection.selected_items()
+    assert not controller.flow.store_problem
+
+
+def test_inventory_failure_is_not_successful_empty_read(qapp) -> None:
+    session = FakeSession()
+    source = SessionSource(session)
+    source.connected = True
+    source.inventory_pending = True
+    source._on_missing("", source._missing_generation, None, {})
+    controller = Restore4b(source)
+    assert controller.home["state"] == "inventory_error"
+    source._on_missing("", source._missing_generation, [], {})
+    assert controller.home["state"] == "empty"
+
+
+@pytest.mark.parametrize("args", (
+    ["--demo"], ["--screenshot-dir", "out"], ["--ui", "quick", "--demo"],
+    ["--ui", "quick-legacy", "--demo"], ["--ui", "quick-legacy", "--screenshot-dir", "out"],
+))
+def test_quick_rejects_demo_before_creating_live_session(monkeypatch, args) -> None:
+    from apprestore_core import frozen
+    from apprestore_gui import app
+
+    monkeypatch.setattr(frozen, "is_frozen", lambda: True)
+    monkeypatch.setattr("apprestore_gui.ui4b.window.main", lambda: pytest.fail("opened Quick"))
+    monkeypatch.setattr("apprestore_gui.quick_window.main", lambda: pytest.fail("opened Quick legacy"))
+    with pytest.raises(SystemExit) as exc:
+        app.main(args)
+    assert exc.value.code == 2
+
+
+def test_cancel_by_click_during_space_check_never_dispatches(qapp) -> None:
+    import threading
+
+    from PySide6.QtTest import QTest
+
+    started, resume, completed = threading.Event(), threading.Event(), threading.Event()
+    source = FakeSource("missing")
+    source._items = source._items[:1]
+
+    def slow_space():
+        started.set()
+        resume.wait(5)
+        return source.space()
+
+    source.fresh_space = slow_space
+    controller = Restore4b(source)
+    original = controller._check_space
+
+    def observed_check(*args):
+        try:
+            original(*args)
+        finally:
+            completed.set()
+
+    controller._check_space = observed_check
+    engine, _icons, warnings = open_window(qapp, controller)
+    window = engine.rootObjects()[0]
+    try:
+        QTest.qWait(50)
+        _click_visible_label(window, "Выбрать и вернуть")
+        wait(qapp, lambda: window.findChild(QQuickItem, "pickerList") is not None)
+        assert not controller.footer["goEnabled"]
+        _click_visible_label(window, "Выбрать всё")
+        wait(qapp, lambda: controller.footer["goEnabled"])
+        _click_visible_label(window, "Вернуть 1")
+        assert started.wait(2)
+        assert controller.footer["warnText"] == "Проверяем место на телефоне…"
+        _click_visible_label(window, "Отмена")
+        assert not controller.pickerOpen and not controller._checking_space
+        resume.set()
+        assert completed.wait(2)
+        qapp.processEvents()
+        assert not controller.flow.running and not source.calls and not controller.consent.get("open")
+        assert not warnings
+    finally:
+        resume.set()
+        window.close()
+        del window, engine
+        qapp.processEvents()

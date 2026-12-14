@@ -80,8 +80,12 @@ def test_schema_wal_and_round_trip_without_reopening_ipa(
     index = IpaIndex(database)
     assert index.upsert(record).upserted == 1
 
-    def unexpected_lstat(_: Path) -> os.stat_result:
-        raise AssertionError("get() ignored the scanner-provided stat result")
+    original_lstat = Path.lstat
+
+    def unexpected_lstat(path: Path) -> os.stat_result:
+        if path.name == ipa.name:
+            raise AssertionError("get() ignored the scanner-provided stat result")
+        return original_lstat(path)  # the index itself is checked on every open
 
     monkeypatch.setattr(Path, "lstat", unexpected_lstat)
     noncanonical_path = os.path.join(

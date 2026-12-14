@@ -59,6 +59,12 @@ class FakeTools:
         self.purchase_calls.append({"store_id": store_id})
         return {"success": True}
 
+    def ipatool_auth_info(self):
+        return {"email": "a@example.invalid", "countryCode": "RU", "success": True}
+
+    def license_preflight(self):
+        return None
+
     def account_country(self) -> str:
         return "ru"
 
@@ -73,6 +79,8 @@ class FakeTools:
         self,
         _udid: str,
         _bundle_id: str,
+        *,
+        build_number_only: bool = False,
     ) -> tuple[DeviceAppState, str | None]:
         return DeviceAppState.INSTALLED, "1.0"
 
@@ -91,7 +99,7 @@ class ServiceTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.library = self.root / "library"
         self.cache = self.root / "cache"
-        self.good = make_ipa(self.root / "good.ipa")
+        self.good = make_ipa(self.root / "good.ipa", store_id="12345678")
         self.wrong = make_ipa(
             self.root / "wrong.ipa",
             bundle_id="com.example.wrong",
@@ -132,44 +140,38 @@ class ServiceTests(unittest.TestCase):
             cache=self.cache,
         )
 
-    def test_wrong_store_result_falls_back_to_exact_bundle(self) -> None:
-        tools = FakeTools([self.wrong, self.good])
-        target = self.service(tools).download(
-            "com.example.alpha",
-            "12345678",
-            acquire_license=True,
-        )
-        self.assertTrue(target.is_file())
-        self.assertEqual(len(tools.download_calls), 2)
-        self.assertEqual(tools.download_calls[0]["store_id"], "12345678")
-        self.assertFalse(tools.download_calls[0]["purchase"])
-        self.assertEqual(
-            tools.download_calls[1]["bundle_id"],
-            "com.example.alpha",
-        )
-        self.assertFalse(tools.download_calls[1]["purchase"])
-        self.assertNotEqual(
-            Path(tools.download_calls[0]["output"]).parent,
-            Path(tools.download_calls[1]["output"]).parent,
-        )
-        self.assertTrue(
-            all(not bool(call["purchase"]) for call in tools.download_calls)
-        )
+    def test_wrong_store_result_is_terminal(self) -> None:
+        for acquire in (False, True):
+            tools = FakeTools([self.wrong, self.good])
+            with self.assertRaisesRegex(AppRestoreError, "refusing to install"):
+                self.service(tools).download(
+                    "com.example.alpha", "12345678", acquire_license=acquire,
+                )
+            self.assertEqual(len(tools.download_calls), 1)
+            self.assertEqual(tools.purchase_calls, [])
+            self.remember.assert_not_called()
+            self.assertEqual(list(self.library.glob("*.ipa")), [])
 
-    def test_purchase_is_skipped_after_definitive_identity_mismatch(self) -> None:
-        tools = FakeTools([self.wrong, self.wrong])
-        with self.assertRaisesRegex(AppRestoreError, "another app|different|mismatch|bundle"):
-            self.service(tools).download(
-                "com.example.alpha",
-                "12345678",
-                acquire_license=True,
-            )
-        self.assertEqual(tools.purchase_calls, [])
+    def test_store_download_requires_matching_metadata(self) -> None:
+        old = make_ipa(self.root / "old.ipa")
+        for sample, sid in [(old, "12345678"), (self.good, "87654321")]:
+            tools = FakeTools([sample])
+            with self.assertRaisesRegex(AppRestoreError, "mismatch"):
+                self.service(tools).restore_by_store_id("phone", sid, acquire_license=True)
+            self.assertEqual(tools.install_calls, [])
+            self.assertEqual(tools.purchase_calls, [])
+            self.remember.assert_not_called()
+        # Old files remain usable by explicit local installation.
+        self.service(FakeTools()).install("phone", old)
 
-        self.assertEqual(len(tools.download_calls), 2)
-        self.assertTrue(
-            all(not bool(call["purchase"]) for call in tools.download_calls)
-        )
+    def test_fallback_cannot_reintroduce_unconfirmed_id(self) -> None:
+        from apprestore_core.models import MissingApp
+
+        tools = FakeTools([None, self.good])
+        service = self.service(tools)
+        service.restore_missing("phone", MissingApp("com.example.alpha", "Alpha", store_id="87654321"))
+        self.assertEqual(len(tools.install_calls), 1)
+        self.assertEqual([c.kwargs["store_id"] for c in self.remember.call_args_list], [None, None])
 
     def test_failure_never_uses_newest_decoy(self) -> None:
         decoy = make_ipa(
@@ -254,7 +256,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIn('"mode": null', self.journal.read_text(encoding="utf-8"))
 
     def test_acquire_license_by_bundle_purchases_by_track_id_once(self) -> None:
-        tools = FakeTools(["LICENSE", "LICENSE", self.good])
+        tools = FakeTools(["LICENSE", self.good])
         target = self.service(tools).download(
             "com.example.alpha", "12345678", acquire_license=True
         )

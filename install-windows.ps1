@@ -13,8 +13,8 @@ $AppRestoreVersion = "0.4.1"
 $ManagedInstallMarkerName = ".apprestore-managed"
 $ManagedInstallMarkerValue = "AppRestore managed installation v1"
 $IpaToolVersion = "2.8.1"
-$IpaToolSha256 = "0c5165292d7d17371e9401599c00f4bbc615e75cf9265ffa586266336c48beee"
-$IpaToolUrl = "https://github.com/J3ckJ/AppRestore/releases/download/ipatool-2.8.1-apprestore/ipatool-$IpaToolVersion-windows-amd64.tar.gz"
+$IpaToolSha256 = "@@SHA256-windows-amd64@@"
+$IpaToolUrl = "https://github.com/J3ckJ/AppRestore/releases/download/v$AppRestoreVersion/ipatool-$IpaToolVersion-windows-amd64.tar.gz"
 $PythonInstallerVersion = "3.12.10"
 $PythonInstallerSha256 = "67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb"
 $PythonInstallerUrl = "https://www.python.org/ftp/python/$PythonInstallerVersion/python-$PythonInstallerVersion-amd64.exe"
@@ -552,7 +552,7 @@ function Find-TrustedWinget {
 function Find-CompatiblePython {
     $VersionCheck = (
         "import struct, sys; " +
-        "raise SystemExit(0 if (3, 10) <= sys.version_info < (3, 14) " +
+        "raise SystemExit(0 if (3, 11) <= sys.version_info < (3, 14) " +
         "and struct.calcsize('P') * 8 == 64 else 1)"
     )
     $KnownPythonRoot = Join-Path $KnownLocalAppData "Programs\Python"
@@ -616,7 +616,7 @@ function Install-CompatiblePython {
 
     $Winget = Find-TrustedWinget
     if ($null -ne $Winget) {
-        Write-Host "Python 3.10–3.13 не найден. Установка Python 3.12 для текущего пользователя…"
+        Write-Host "Python 3.11–3.13 не найден. Установка Python 3.12 для текущего пользователя…"
         & $Winget install `
             -e `
             --id Python.Python.3.12 `
@@ -1145,6 +1145,9 @@ $BackupRoot = Join-Path $ProgramsRoot "AppRestore.backup-$TransactionId"
 try {
     New-Item -ItemType Directory -Path $ExtractPath -Force | Out-Null
 
+    if ($IpaToolSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "Для установки используйте исходный архив выпуска с SHA-256 ipatool. Для разработки см. docs/RUN-FROM-SOURCE.md."
+    }
     Write-Host "Скачивание проверенного ipatool v$IpaToolVersion..."
     $PreviousSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
     try {

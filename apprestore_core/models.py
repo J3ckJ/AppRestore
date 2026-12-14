@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -33,9 +33,13 @@ class IpaMetadata:
     name: str
     version: str
     size: int
+    # Used only for a fresh installation snapshot. Keep the persisted index
+    # and the public CLI metadata unchanged.
+    build_number_only: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("build_number_only")
         data["path"] = str(self.path)
         return data
 
@@ -63,6 +67,7 @@ class RedownloadRequestState(str, Enum):
     COMPLETED = "completed"
     FAILED_BEFORE_REQUEST = "failed-before-request"
     INDETERMINATE = "indeterminate"
+    REJECTED = "rejected"
 
 
 @dataclass(frozen=True)

@@ -37,8 +37,8 @@ Column {
         lineHeightMode: Text.FixedHeight
         lineHeight: 22 * 1.4
         text: root.step === 1
-            ? "Сгруженные приложения и те, что убрали из App Store: банки, сервисы, игры. По кабелю, на ваш телефон. Бесплатно, с открытым кодом."
-            : "Удалённые из App Store приложения есть только на серверах Apple. Скачать их можно на <font color='" + Theme.ink + "'><b>ваш</b></font> Apple ID."
+            ? "Проверим, какие приложения сгружены или отсутствуют на устройстве. Вы сами выберете, что попробовать вернуть."
+            : "Для загрузки приложения из App Store нужен <font color='" + Theme.ink + "'><b>ваш</b></font> Apple ID."
     }
 
     // step 2: numbered steps
@@ -70,7 +70,7 @@ Column {
         width: 520
         Rectangle { width: parent.width; height: 1; color: Theme.ink }
         Repeater {
-            model: [ { t: "Сгруженные", v: "не нужен", need: false }, { t: "Свой файл IPA", v: "не нужен", need: false }, { t: "Удалённые из App Store", v: "нужен", need: true } ]
+            model: [ { t: "Сгруженные", v: "не нужен", need: false }, { t: "Свой файл IPA", v: "не нужен", need: false }, { t: "Загрузка из App Store", v: "нужен", need: true } ]
             Item {
                 width: 520; height: 12 + 22 + 12 + 1
                 T { y: 12; token: "table"; text: modelData.t }

@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic as Basic
 import "../theme"
 
-// «Настройки» (02-picker §6b): «Поиск» — «Искать в архиве» (on by default,
+// «Настройки» (02-picker §6b): «Поиск» — «Искать в архиве» (off by default,
 // applied at once) with Лена's caption; «Обновления» — the old window's check.
 Sheet {
     id: root

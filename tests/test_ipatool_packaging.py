@@ -81,7 +81,7 @@ def test_archive_layout_and_headers_are_fixed(tmp_path: Path) -> None:
 
 def test_locally_built_archive_can_be_installed_into_gui_bundle(tmp_path: Path) -> None:
     binary = tmp_path / "built.exe"
-    binary.write_bytes(b"MZ patched ipatool\0appstore.CountryCodeFromStoreFront")
+    binary.write_bytes(b"MZ 2.8.1-apprestore.2 expected-account-sha256 expected-country expected-bundle-id\0appstore.CountryCodeFromStoreFront")
     archive = tmp_path / "ipatool.tar.gz"
     _pack_module().pack(binary, "ipatool-2.8.1-windows-amd64.exe", MTIME, archive)
     destination = tmp_path / "AppRestore"
@@ -115,6 +115,8 @@ def test_patch_pins_match_files_and_order() -> None:
         "0006-ipatool-product-post-redirects.patch",
         "0007-ipatool-purchase-evidence.patch",
         "0008-ipatool-unavailable-redownload-update-probe.patch",
+        "0009-ipatool-session-and-store-safety.patch",
+        "0015-ipatool-dependencies.patch",
     ]
     patches = ROOT / "packaging" / "patches"
     for name, pinned in entries:
@@ -151,7 +153,7 @@ def test_gui_workflows_build_and_bundle_current_patched_ipatool() -> None:
         workflow = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
         assert "packaging/build-ipatool.sh" in workflow, name
         assert "--ipatool-archive" in workflow, name
-        assert "go-version: \"1.26.5\"" in workflow, name
+        assert "go-version: \"1.26.12\"" in workflow, name
     selftest = (ROOT / "apprestore_gui" / "selftest.py").read_text(encoding="utf-8")
     assert "capabilities.patched_build" in selftest
     assert "appstore.CountryCodeFromStoreFront" in selftest

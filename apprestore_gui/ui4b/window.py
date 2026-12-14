@@ -88,7 +88,7 @@ def build(settings: QSettings) -> tuple[QQmlApplicationEngine | None, list[Any]]
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def show_update(info: Any) -> None:
-        # the old window's dialog (download, checksum, swap); needs QApplication
+        # The shared download dialog needs QApplication.
         from PySide6.QtWidgets import QApplication
 
         if QApplication.instance() is None or not isinstance(QApplication.instance(), QApplication):

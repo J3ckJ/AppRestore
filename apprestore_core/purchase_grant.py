@@ -12,6 +12,7 @@ that ``purchase_license`` is called from the gate only.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 
 _MINT_KEY = object()
@@ -22,12 +23,15 @@ class PurchaseNotAllowed(RuntimeError):
 
 
 class PurchaseGrant:
-    __slots__ = ("track_id", "_key", "_spent", "_lock")
+    __slots__ = ("_key", "_lock", "_spent", "account_hash", "bundle_id", "country", "track_id")
 
-    def __init__(self, track_id: str, *, _key: object) -> None:
+    def __init__(self, track_id: str, *, _key: object, account: str = "", country: str = "", bundle_id: str = "") -> None:
         if _key is not _MINT_KEY:
             raise PurchaseNotAllowed("a PurchaseGrant is issued by the license gate only")
         self.track_id = str(track_id)
+        self.account_hash = hashlib.sha256(account.strip().lower().encode("utf-8")).hexdigest() if account else ""
+        self.country = country
+        self.bundle_id = bundle_id
         self._key = _key
         self._spent = False
         self._lock = threading.Lock()
@@ -43,13 +47,16 @@ class PurchaseGrant:
             self._spent = True
 
 
-def _mint(track_id: str) -> PurchaseGrant:
+def _mint(track_id: str, *, account: str, country: str, bundle_id: str) -> PurchaseGrant:
     """For ``license_gate`` only."""
 
-    return PurchaseGrant(track_id, _key=_MINT_KEY)
+    return PurchaseGrant(track_id, _key=_MINT_KEY, account=account, country=country, bundle_id=bundle_id)
 
 
-def require_grant(grant: object, track_id: str) -> None:
+def require_grant(grant: object, track_id: str) -> PurchaseGrant:
     if not isinstance(grant, PurchaseGrant):
         raise PurchaseNotAllowed("ipatool purchase needs a grant from the license gate")
+    if not grant.account_hash or not grant.bundle_id or not grant.country:
+        raise PurchaseNotAllowed("the grant must identify an account, storefront and app")
     grant.spend(track_id)
+    return grant

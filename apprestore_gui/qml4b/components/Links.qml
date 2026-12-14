@@ -3,7 +3,7 @@ import "../theme"
 
 // QuietLinks (спека §1.1): ink2; hover — ink + подчёркивание 1px с отступом 2;
 // фокус — кольцо 2px ink, радиус 6, отступ 2. Рука-курсор на обеих ОС.
-Row {
+Flow {
     id: root
     property var items: []
     signal activated(string name)

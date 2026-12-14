@@ -44,8 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     if dispatched is not None:
         return dispatched
 
-    # Used by the updater on the freshly installed copy before the old one is
-    # removed: imports only, no window, no network.
+    # CI smoke check of the unpacked build, without login or a window.
     if raw[:1] == ["--update-health-check"]:
         from apprestore_gui.updater import health_check
 
@@ -55,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--demo",
         action="store_true",
-        help="run with demo device/apps and prefetch real App Store icons",
+        help="use the Widgets demo device/apps and prefetch real App Store icons",
     )
     parser.add_argument(
         "--ui",
@@ -72,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         "--screenshot-dir",
         type=str,
         default="",
-        help="capture offscreen PNGs of main pages into this directory and exit",
+        help="capture offscreen PNGs of Widgets pages into this directory and exit",
     )
     parser.add_argument(
         "--self-test",
@@ -94,6 +93,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diagnostics-owned-control", action="store_true",
                         help="also inspect one app from this signed-in account's purchase history")
     args = parser.parse_args(raw)
+
+    # Both Quick frontends always create a live session. Fail before Qt or
+    # any device/account access when a demo or capture was requested.
+    if (args.demo or args.screenshot_dir) and args.ui != "widgets":
+        parser.error("--demo and --screenshot-dir require --ui widgets")
 
     if args.diagnose_download:
         if args.ui != "quick" or args.demo or args.self_test or args.screenshot_dir:

@@ -33,7 +33,7 @@ finally:
 sys.stdout.write("\\nenter 2FA code: ")
 sys.stdout.flush()
 code = sys.stdin.readline().strip()
-ok = password == "pw" and code == "123456"
+ok = password in ("pw", "password") and code == "123456"
 print("ok" if ok else "bad")
 sys.exit(0 if ok else 1)
 """
@@ -58,7 +58,7 @@ def test_posix_uses_builtin_pty() -> None:
     assert _load_pty_process() is PosixPtyProcess
 
 
-@pytest.mark.parametrize(("password", "code", "ok"), [("pw", "123456", True), ("wrong-pass", "000000", False)])
+@pytest.mark.parametrize(("password", "code", "ok"), [("pw", "123456", True), ("password", "123456", True), ("wrong-pass", "000000", False)])
 def test_window_login_asks_for_code_on_posix(
     fake_ipatool: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -94,7 +94,7 @@ def test_window_login_asks_for_code_on_posix(
     assert result.ok is ok
     transcript = "".join(output)
     assert password not in transcript
-    assert "enter password" in transcript
+    assert "enter " in transcript if password == "password" else "enter password" in transcript
 
 
 @pytest.mark.parametrize("driver", ["login", "unlock"])

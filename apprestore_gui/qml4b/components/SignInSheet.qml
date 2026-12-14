@@ -53,6 +53,14 @@ Sheet {
             textFormat: Text.StyledText
             text: root.s.sub || ""
         }
+        Item { width: 1; height: 16; visible: !root.codePhase }
+        InfoLine {
+            maxWidth: col.width
+            visible: !root.codePhase
+            wrap: true
+            glyph: root.keychainPhase ? "lock" : "info"
+            text: root.s.fine || ""
+        }
         Item { width: 1; height: 22 }
 
         T { visible: !root.codePhase && !root.keychainPhase; token: "fieldLabel"; color: Theme.ink2; text: "Почта Apple ID" }
@@ -100,7 +108,8 @@ Sheet {
                 focus: !!root.s.code && !root.isWindows
                 readOnly: !!root.s.busy
                 maximumLength: 6
-                inputMethodHints: Qt.ImhDigitsOnly
+                echoMode: TextInput.Password
+                inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
                 validator: RegularExpressionValidator { regularExpression: /\d{0,6}/ }
                 Keys.onPressed: function(e) {
                     if (e.matches(StandardKey.Paste) && !codeInput.readOnly) {
@@ -126,7 +135,7 @@ Sheet {
                         T {
                             anchors.centerIn: parent
                             token: "codeDigit"
-                            text: codeInput.text.charAt(index)
+                            text: index < codeInput.text.length ? "•" : ""
                         }
                     }
                 }
@@ -138,6 +147,7 @@ Sheet {
             objectName: "signInCodeField"
             visible: !!root.s.code && root.isWindows
             digits: true
+            secret: true
             readOnly: !!root.s.busy
             placeholder: root.s.codePlaceholder || ""
             focus: !!root.s.code && root.isWindows
@@ -165,14 +175,6 @@ Sheet {
             width: parent.width; wrapMode: Text.WordWrap
             elide: Text.ElideNone
             text: root.s.hint || ""
-        }
-        Item { width: 1; height: 16 }
-        InfoLine {
-            maxWidth: col.width
-            visible: !root.codePhase
-            wrap: true
-            glyph: "lock"
-            text: root.s.fine || ""
         }
         Item { width: 1; height: 20 }
         Item {
@@ -231,7 +233,8 @@ Sheet {
             readOnly: f.readOnly
             activeFocusOnTab: !f.readOnly
             echoMode: f.secret ? TextInput.Password : TextInput.Normal
-            inputMethodHints: f.digits ? Qt.ImhDigitsOnly : Qt.ImhNone
+            inputMethodHints: (f.digits ? Qt.ImhDigitsOnly : Qt.ImhNone) |
+                              (f.secret ? Qt.ImhSensitiveData | Qt.ImhNoPredictiveText : Qt.ImhNone)
             maximumLength: f.digits ? 6 : 256
             validator: f.digits ? digitsOnly : null
             clip: true

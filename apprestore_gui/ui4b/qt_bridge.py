@@ -30,7 +30,7 @@ from PySide6.QtCore import (
     Slot,
 )
 
-from apprestore_gui.ui4b.catalog import ACTION_IPA, ACTION_NONE, ACTION_STORE, GROUP_REGION, GROUP_REMOVED, RestoreItem, build_items
+from apprestore_gui.ui4b.catalog import ACTION_IPA, ACTION_NONE, ACTION_OFFLOADED, ACTION_STORE, GROUP_REGION, GROUP_REMOVED, RestoreItem, build_items
 from apprestore_gui.ui4b.flow import APPLE_REJECTED_NOTE, RestoreFlow
 from apprestore_gui.ui4b.formatting import format_size
 from apprestore_gui.ui4b.licenses import (
@@ -44,7 +44,7 @@ from apprestore_gui.ui4b.licenses import (
     slot_text,
 )
 from apprestore_gui.ui4b.licenses import candidates as license_candidates
-from apprestore_gui.ui4b.home import STATE_APPLE_REJECTED, STATE_DONE, STATE_STORE_MISMATCH, HomeInput, PhoneApp, home_view, link_action
+from apprestore_gui.ui4b.home import STATE_APPLE_REJECTED, STATE_DONE, STATE_INVENTORY_ERROR, STATE_STORE_MISMATCH, HomeInput, PhoneApp, home_view, link_action
 from apprestore_gui.ui4b.history import ID_BAD, history_view, name_for_store_id, parse_store_id
 from apprestore_gui.ui4b.journal import journal_view
 from apprestore_gui.ui4b.region import apply_statuses, load_classifier
@@ -74,18 +74,18 @@ def _active_device_name(rows: list[dict[str, object]]) -> str:
         if row.get("active"):
             return str(row.get("name") or "").strip()
     return ""
+from apprestore_core.account_state import LOGIN_NOTICE
 from apprestore_core.license_gate import is_store_mismatch
 from apprestore_core.license_guard import DEFAULT_TOTAL_LIMIT
 from apprestore_gui.ui4b.queue import LIMIT_ERROR
 from apprestore_gui.ui4b.onboarding import illustration_tiles, scanning_count, scanning_tiles
 from apprestore_gui.ui4b.scan import ScanCounter
-from apprestore_gui.ui4b.search import SEARCH_HINT, search_store
+from apprestore_gui.ui4b.search import search_store
 from apprestore_gui.ui4b.selection import CHECK_ON, OFFLINE_FOOTER, Selection
 from apprestore_core.delisted_attempt import on_account as attempt_account
 from apprestore_core.delisted_attempt import reset_session as reset_attempt_session
 from apprestore_core.catalog import lookup_itunes_offers
-from apprestore_core.delisted_attempt import is_attempt_status, may_offer, status_value
-from apprestore_core.delisted_attempt import mark_attempted, record_prices, record_region_probe
+from apprestore_core.delisted_attempt import record_prices
 from apprestore_gui.ui4b.find import offers_from
 from apprestore_gui.ui4b.find_qt import Find4b
 from apprestore_gui.ui4b.network import REPROBE_S, any_host_answers, is_offline
@@ -194,6 +194,8 @@ class SourceBase(QObject):
 
     connected = False
     loading = False
+    inventory_failed = False
+    inventory_pending = False
     device_name = ""
     noun = "iPhone"
     signed_in = False
@@ -217,7 +219,10 @@ class SourceBase(QObject):
 
         return None
 
-    def free_prices(self, store_ids: list[str]) -> dict[str, float | None]:
+    def _account_country(self) -> str:
+        return ""
+
+    def free_prices(self, store_ids: list[str], *, country: str = "") -> dict[str, float | None]:
         """iTunes lookup price in the account's country; None = unknown."""
 
         return {}
@@ -316,7 +321,9 @@ class SourceBase(QObject):
     def restore_offloaded(self, keys: list[str]) -> None:
         raise NotImplementedError
 
-    def install_store(self, store_id: str) -> None:
+    def install_store(self, store_id: str, *, acquire: bool = False, expected_account: str = "",
+                      expected_country: str = "",
+                      expected_udid: str = "", expected_bundle_id: str = "") -> bool:
         raise NotImplementedError
 
     def install_ipa(self, path: str) -> None:
@@ -358,8 +365,8 @@ class SourceBase(QObject):
 class SessionSource(SourceBase):
     """Live data from :class:`QuickSession`; installs go through its gated calls."""
 
-    _missingReady = Signal(str, object)
-    _spaceReady = Signal(str, object)
+    _missingReady = Signal(str, int, object, object)
+    _spaceReady = Signal(str, int, object)
     _hostsReady = Signal(bool)
     _namesReady = Signal()
 
@@ -367,6 +374,11 @@ class SessionSource(SourceBase):
         super().__init__()
         self.session = session
         self._missing: list[Any] = []
+        self._inventory_profile = ("", "")
+        self._missing_generation = 0
+        self._awaiting_purchases = False
+        self._missing_failed = False
+        self._space_generation = 0
         self._missing_udid = ""
         self._space = UNKNOWN_SPACE
         self._space_udid = ""
@@ -375,10 +387,15 @@ class SessionSource(SourceBase):
         if hasattr(session, "sessionChanged"):
             session.sessionChanged.connect(self._on_session)
         session.installProgress.connect(self.progress)
-        session.appRestored.connect(self.appRestored)
-        session.restoreSettled.connect(self.restoreSettled)
-        session.installSettled.connect(self.installSettled)
-        session.copySettled.connect(self.copySettled)
+        self._operation: tuple[object, str, str] | None = None
+        self._tagged = hasattr(session, "operationSettled")
+        if self._tagged:
+            session.operationSettled.connect(self._on_operation)
+        else:
+            session.appRestored.connect(self.appRestored)
+            session.restoreSettled.connect(self.restoreSettled)
+            session.installSettled.connect(self.installSettled)
+            session.copySettled.connect(self.copySettled)
         if hasattr(session, "keychainPrompt"):
             session.keychainPrompt.connect(self.keychainPrompt)
         if hasattr(session, "loginPrompt"):
@@ -410,6 +427,7 @@ class SessionSource(SourceBase):
     # -- reading ---------------------------------------------------------------
 
     def _on_purchases(self) -> None:
+        self._awaiting_purchases = False
         self._purchase_name_book = None
         self.changed.emit()
 
@@ -438,12 +456,28 @@ class SessionSource(SourceBase):
             self._hosts_answer = None
         self._set_online(not is_offline(state, self._hosts_answer))
         udid = s.current_udid()
+        profile = (udid if self.connected else "", self.account_email.strip().casefold())
+        if profile != self._inventory_profile:
+            self._inventory_profile = profile
+            self._missing_generation += 1
+            self._space_generation += 1
+            self._missing = []
+            self._missing_failed = False
+            self.inventory_pending = False
+            self._statuses = {}
+            self._space = UNKNOWN_SPACE
+            self._space_udid = self._missing_udid = self._phone_udid = ""
         if self.connected and udid and not self.loading and udid != self._missing_udid:
             self._missing_udid = udid
-            threading.Thread(target=self._load_missing, args=(udid,), daemon=True, name="ui4b-missing").start()
+            self.inventory_pending = True
+            self._missing_generation += 1
+            threading.Thread(target=self._load_missing, args=(udid, self._missing_generation),
+                             daemon=True, name="ui4b-missing").start()
         if self.connected and udid and udid != self._space_udid:
             self._space_udid = udid
-            threading.Thread(target=self._load_space, args=(udid,), daemon=True, name="ui4b-space").start()
+            self._space_generation += 1
+            threading.Thread(target=self._load_space, args=(udid, self._space_generation),
+                             daemon=True, name="ui4b-space").start()
         if self.connected and udid and udid != self._phone_udid and hasattr(s, "loadPhone"):
             self._phone_udid = udid
             s.loadPhone()
@@ -452,6 +486,7 @@ class SessionSource(SourceBase):
             self._missing_udid = ""
             self._space_udid = ""
             self._space = UNKNOWN_SPACE
+        self.inventory_failed = self._missing_failed or bool(getattr(s, "note", ""))
         self.changed.emit()
 
     def devices(self) -> list[dict[str, object]]:
@@ -470,13 +505,16 @@ class SessionSource(SourceBase):
         if callable(choose):
             choose(email)
 
-    def _load_missing(self, udid: str) -> None:
+    def _load_missing(self, udid: str, generation: int) -> None:
         try:
             apps = self.session.service.missing(udid)
-        except Exception:  # noqa: BLE001 - the list just stays without them
-            apps = []
-        self._statuses = self._classify(apps)
-        self._missingReady.emit(udid, apps)
+        except Exception:  # noqa: BLE001 - distinguish a failed read from a successful empty list
+            self._missingReady.emit(udid, generation, None, {})
+            return
+        if generation != self._missing_generation:
+            return
+        statuses = self._classify(apps)
+        self._missingReady.emit(udid, generation, apps, statuses)
 
     def _classify(self, apps: object) -> dict[str, object]:
         """region_probe for the user's apps not on the phone (worker thread, only online)."""
@@ -492,8 +530,12 @@ class SessionSource(SourceBase):
         ids = [str(getattr(app, "store_id", "") or "") for app in apps or []]  # type: ignore[union-attr]
         return classify_region_ids(load_classifier(), ids, country or None, online=self.online)
 
-    def _on_missing(self, udid: str, apps: object) -> None:
-        if udid == self.session.current_udid():
+    def _on_missing(self, udid: str, generation: int, apps: object, statuses: object) -> None:
+        if generation == self._missing_generation and udid == self.session.current_udid():
+            self.inventory_pending = False
+            self._missing_failed = apps is None
+            self.inventory_failed = self._missing_failed or bool(getattr(self.session, "note", ""))
+            self._statuses = statuses if isinstance(statuses, dict) else {}
             self._missing = list(apps or [])  # type: ignore[call-overload]
             self.changed.emit()
 
@@ -524,7 +566,12 @@ class SessionSource(SourceBase):
             self.session.saveCopies(list(bundle_ids))
 
     def files_note(self) -> tuple[str, bool]:
-        return (str(getattr(self.session, "filesNote", "") or ""), bool(getattr(self.session, "filesBusy", False)))
+        note = str(getattr(self.session, "filesNote", "") or "")
+        core = getattr(getattr(self.session, "service", None), "core", None)
+        warning = getattr(getattr(core, "tools", None), "staging_warning", "")
+        if warning:
+            note = f"{note} {warning}".strip()
+        return note, bool(getattr(self.session, "filesBusy", False))
 
     def reload_device(self) -> None:
         self._missing_udid = ""
@@ -567,15 +614,16 @@ class SessionSource(SourceBase):
         self._set_online(not is_offline(state, ok))
         self.changed.emit()
 
-    def _load_space(self, udid: str) -> None:
+    def _load_space(self, udid: str, generation: int) -> None:
         try:
             space = query_device_space(self.session.service.core.tools, udid)
         except Exception:  # noqa: BLE001 - no service yet: «не удалось проверить»
             space = UNKNOWN_SPACE
-        self._spaceReady.emit(udid, space)
+        self._spaceReady.emit(udid, generation, space)
 
-    def _on_space(self, udid: str, space: object) -> None:
-        if udid == self.session.current_udid() and isinstance(space, DeviceSpace):
+    def _on_space(self, udid: str, generation: int, space: object) -> None:
+        if (generation == self._space_generation and udid == self.session.current_udid()
+                and isinstance(space, DeviceSpace)):
             self._space = space
             self.changed.emit()
 
@@ -677,8 +725,8 @@ class SessionSource(SourceBase):
             return None
         return {str(row.get("trackId") or "") for row in rows} - {""}
 
-    def free_prices(self, store_ids: list[str]) -> dict[str, float | None]:
-        country = self._account_country()
+    def free_prices(self, store_ids: list[str], *, country: str = "") -> dict[str, float | None]:
+        country = country or self._account_country()
         out: dict[str, float | None] = {str(sid): None for sid in store_ids}
         ids = [sid for sid in out if sid.isdigit() and int(sid) > 0]
         if not country or not ids:
@@ -725,12 +773,16 @@ class SessionSource(SourceBase):
             if callable(invalidate):
                 invalidate()
             self._missing_udid = udid
-            threading.Thread(target=self._load_missing, args=(udid,), daemon=True, name="ui4b-missing").start()
+            self.inventory_pending = True
+            self._missing_generation += 1
+            threading.Thread(target=self._load_missing, args=(udid, self._missing_generation),
+                             daemon=True, name="ui4b-missing").start()
 
     def fresh_space(self) -> DeviceSpace:
+        generation = self._space_generation
         udid = self.session.current_udid()
         space = query_device_space(self.session.service.core.tools, udid)
-        self._spaceReady.emit(udid, space)
+        self._spaceReady.emit(udid, generation, space)
         return space
 
     def scan(self) -> tuple[int, int | None, bool]:
@@ -743,22 +795,58 @@ class SessionSource(SourceBase):
                 total = int(progress.split(" из ", 1)[1])
             except ValueError:
                 total = None
-        return (len(rows), total, not busy and not self.loading)
+        checked = progress.split(" из ", 1)[0]
+        # Cache hits are visible immediately but do not represent fresh progress.
+        count = int(checked) if checked.isdecimal() else (0 if busy else len(rows))
+        done = not (self._awaiting_purchases or busy or self.loading or self.inventory_pending)
+        return count, total, done
 
     # -- actions ---------------------------------------------------------------
 
-    def restore_offloaded(self, keys: list[str]) -> None:
-        self.session.restore(keys)
+    def _dispatch(self, action: str, key: str, start: Callable[..., bool | None]) -> bool:
+        if not self._tagged:
+            return start() is not False
+        token = object()
+        self._operation = (token, action, key)
+        if start(operation_token=token) is False:
+            self._operation = None
+            return False
+        return True
 
-    def install_store(self, store_id: str) -> None:
-        # QuickSession.installStore → license_gate.run_with_free_license.
-        self.session.installStore(store_id)
+    @Slot(object, str, bool, str)
+    def _on_operation(self, token: object, key: str, ok: bool, text: str) -> None:
+        operation = self._operation
+        if operation is None or token is not operation[0] or key != operation[2]:
+            return
+        self._operation = None
+        if operation[1] == ACTION_OFFLOADED:
+            if ok:
+                self.appRestored.emit(key)
+            self.restoreSettled.emit(text)
+        elif operation[1] == ACTION_IPA:
+            self.copySettled.emit(key, ok, text)
+        else:
+            self.installSettled.emit(key, ok, text)
 
-    def install_ipa(self, path: str) -> None:
-        self.session.installSaved(path)
+    def restore_offloaded(self, keys: list[str], **context: object) -> bool:
+        if len(keys) != 1:
+            return False
+        return self._dispatch(ACTION_OFFLOADED, keys[0], lambda **tag: self.session.restore(keys, **context, **tag))
+
+    def install_store(self, store_id: str, *, acquire: bool = False, expected_account: str = "",
+                      expected_country: str = "",
+                      expected_udid: str = "", expected_bundle_id: str = "") -> bool:
+        return self._dispatch(ACTION_STORE, store_id, lambda **tag: self.session.installStore(
+            store_id, acquire=acquire, expected_account=expected_account, expected_country=expected_country,
+            expected_udid=expected_udid, expected_bundle_id=expected_bundle_id, **tag,
+        ))
+
+    def install_ipa(self, path: str, **context: object) -> bool:
+        return self._dispatch(ACTION_IPA, path, lambda **tag: self.session.installSaved(path, **context, **tag))
 
     def start_scan(self) -> None:
-        if self.session.signedIn:
+        self._awaiting_purchases = bool(self.session.signedIn)
+        if self._awaiting_purchases:
             self.session.loadPurchases()
 
     def login(self, email: str, password: str) -> None:
@@ -783,10 +871,9 @@ class Restore4b(QObject):
     """Everything the 4b QML reads. One ``changed`` signal; QML re-reads properties."""
 
     changed = Signal()
-    storeSearchRequested = Signal(str)
     #: «Войти» / «Войти заново»: QML opens the sign-in sheet (2FA inside).
     signInRequested = Signal()
-    _spaceChecked = Signal(object)  # (space, chosen, owned, prices)
+    _spaceChecked = Signal(object)  # (generation, space, chosen, owned, prices, counts)
 
     #: the archive switch in «Настройки» (window.py stores it in QSettings).
     archiveSearchChanged = Signal(bool)
@@ -822,6 +909,7 @@ class Restore4b(QObject):
         self._files_open = False
         self._files_mode = "list"
         self._files_chosen: set[str] = set()
+        self._selected_profile: tuple[str, str] | None = None
         self._history_open = False
         self._history_query = ""
         self._history_id_note = ""
@@ -832,6 +920,8 @@ class Restore4b(QObject):
         self._picker_open = False
         self._done_dismissed = False
         self._checking_space = False
+        self._check_generation = 0
+        self._check_profile: tuple[str, str, bool, bool, bool] | None = None
         self._home: dict[str, object] = {}
         self._step = 0
         self._revision = 0
@@ -843,7 +933,6 @@ class Restore4b(QObject):
         self._journal_open = False
         self._consent: dict[str, object] = {}
         self._limit_note: tuple[object, object] = (None, ("", False))
-        self._found: list[dict[str, str]] = []
         self._account_open = False
         self._signout_confirm = False
         self._patches_missing: tuple[str, ...] = ()
@@ -860,7 +949,6 @@ class Restore4b(QObject):
         source.keychainPrompt.connect(self.openKeychain)
         source.loginPrompt.connect(self.openLoginFor)
         self._spaceChecked.connect(self._start_after_space)
-        self._storeFound.connect(self._on_found)
         self._on_source()
 
     # -- updates ---------------------------------------------------------------
@@ -886,8 +974,24 @@ class Restore4b(QObject):
         if callable(load):
             load()
 
+    def _profile(self) -> tuple[str, str, bool, bool, bool]:
+        src = self.source
+        session = getattr(src, "session", None)
+        udid = session.current_udid() if session is not None else ""
+        return (str(udid or ""), str(src.account_email or "").strip().lower(),
+                bool(src.connected), bool(src.signed_in), bool(src.relogin))
+
+    def _cancel_preflight(self) -> None:
+        self._check_generation += 1
+        self._check_profile = None
+        self._checking_space = False
+        self._consent_plan = None
+        self._consent = {}
+
     def _on_source(self) -> None:
         src = self.source
+        if self._check_profile is not None and self._profile() != self._check_profile:
+            self._cancel_preflight()
         self._load_history()
         self.flow.observe_account(src.signed_in, src.auth_phase, src.relogin, src.account_email)
         if src.signed_in and src.account_email:
@@ -896,7 +1000,7 @@ class Restore4b(QObject):
             self._signin_open = False
             self._keychain_mode = False
             self._forced_email = ""
-        elif self._keychain_mode and src.auth_phase == "out":
+        elif self._keychain_mode and src.auth_phase in ("out", "need_code", "checking_code"):
             # A passphrase can be accepted even when there is no saved Apple ID
             # session yet.  Keep the sheet open, but move on to Apple ID login.
             self._keychain_mode = False
@@ -913,14 +1017,44 @@ class Restore4b(QObject):
                 if it.store_id and it.store_id in self.flow.apple_rejected and it.action == ACTION_STORE else it
                 for it in items
             ]
-        self.selection.set_items(items)
+        profile = self._profile()[:2]
+        switched = self._selected_profile is not None and profile != self._selected_profile
+        if switched:
+            self._files_chosen.clear()
+            self.selection.set_query("")
+            self.selection.set_rail("all")
+            if self._selected_profile[1]:
+                self._history_open = False
+                self._history_account = self._history_id_note = self._history_query = ""
+            if self.flow.running:
+                self.flow.queue.stop()
+            else:
+                # A previous phone's successful rows must not hide apps on this phone.
+                self.flow.queue.entries.clear()
+            self._scan_started = False
+            self.scan = ScanCounter()
+        self._selected_profile = profile
+        self.selection.set_items(items, selected=() if switched else None)
         self.selection.set_space(self.source.space())
         self.selection.set_offline(not src.online)
-        checked, total, done = self.source.scan()
-        self.scan.update(checked, total)
-        if done:
-            self.scan.finish()
         self._refresh()
+
+    def _advance_onboarding(self) -> int:
+        src = self.source
+        step = self.onboarding.step(connected=src.connected, signed_in=src.signed_in, scan_done=False)
+        if step != 4:
+            self._scan_started = False
+            return step
+        if not self._scan_started:
+            self._scan_started = True
+            self.scan.start()
+            src.start_scan()
+        checked, total, done = src.scan()
+        self.scan.update(checked, total)
+        if not done:
+            return 4
+        self.scan.finish()
+        return self.onboarding.step(connected=src.connected, signed_in=src.signed_in, scan_done=True)
 
     def _refresh(self) -> None:
         finished = self.flow.queue.finished
@@ -939,18 +1073,14 @@ class Restore4b(QObject):
             self._on_source()  # NEEDS_PATCHED_BUILD mid-run: re-mark the list (needs-component)
             return
         src = self.source
-        self._step = self.onboarding.step(
-            connected=src.connected, signed_in=src.signed_in, scan_done=self.scan.done
-        )
-        if self._step == 4 and not self._scan_started:
-            self._scan_started = True
-            self.source.start_scan()
+        self._step = self._advance_onboarding()
         queue = self.flow.queue if self.flow.queue.entries else None
         limit_note, limit_total = self._limit_note_for_queue(queue)
         self._home = home_view(
             HomeInput(
                 connected=src.connected,
-                loading=src.loading,
+                loading=src.loading or src.inventory_pending,
+                inventory_failed=src.inventory_failed,
                 device_name=src.device_name,
                 noun=src.noun,
                 signed_in=src.signed_in,
@@ -980,8 +1110,8 @@ class Restore4b(QObject):
 
     def _on_copy_settled(self, key: str, ok: bool, text: str) -> None:
         entry = self.flow.queue.current()
-        if entry is not None and entry.item.ipa_path:
-            self.flow.on_install_settled(entry.item.ipa_path if ok else "", ok, text)
+        if entry is not None and entry.item.action == ACTION_IPA and key and key == entry.item.ipa_path:
+            self.flow.on_install_settled(key, ok, text)
 
     # -- properties --------------------------------------------------------------
 
@@ -1047,7 +1177,7 @@ class Restore4b(QObject):
         frac, done = self.scan.fraction, self.scan.done
         return [
             {"count": scanning_count(offloaded, frac, done), "label": "сгруженных"},
-            {"count": scanning_count(removed, frac, done), "label": "удалённых из App Store"},
+            {"count": scanning_count(removed, frac, done), "label": "нет на устройстве"},
         ]
 
     @Property(int, notify=changed)
@@ -1066,43 +1196,23 @@ class Restore4b(QObject):
 
         return self.picker.header_at(index)
 
-    _storeFound = Signal(object)
-
-    @Property(str, constant=True)
-    def searchHint(self) -> str:
-        return SEARCH_HINT
-
-    @Property("QVariantList", notify=changed)
-    def storeFound(self) -> list[dict[str, str]]:
-        return list(self._found)
-
-    @Slot(str)
-    def searchStore(self, query: str) -> None:
-        """App Store (iTunes search/lookup) + the account's purchases. Nothing else."""
-
-        self.storeSearchRequested.emit(query)
-        if not query.strip() or not self.source.online:
-            return
-        purchases = self.source.purchase_rows()
-        threading.Thread(
-            target=lambda: self._storeFound.emit(self.source.search_store(query, purchases)),
-            daemon=True, name="ui4b-store-search",
-        ).start()
-
-    def _on_found(self, rows: object) -> None:
-        self._found = [
-            dict(r, sourceText="в ваших покупках" if r.get("source") == "purchases" else "App Store")
-            for r in (rows or [])  # type: ignore[union-attr]
-        ]
-        self._refresh()
-
     @Slot(str, str)
     def installFound(self, store_id: str, name: str, store_status: str = "") -> None:
         """A found app: the same path as «Вернуть» (fresh space, consent if needed, gate).
         ``store_status`` comes from region_probe only (Find4b passes its answer)."""
 
+        # A bare numeric ID may have no bundle. Preserve an available
+        # independent identity from purchase history or a public search.
+        bundle_id = ""
+        for row in (*self.source.purchase_rows(), *self.finder.state.store):
+            sid = row.get("trackId") or row.get("track_id") or row.get("storeId")
+            if str(sid or "") == store_id:
+                bundle_id = str(row.get("bundleId") or row.get("bundle_id") or "")
+                if bundle_id:
+                    break
         item = RestoreItem(key=f"store:{store_id}", name=name or store_id, group=GROUP_REMOVED,
-                           action=ACTION_STORE, store_id=store_id, store_status=store_status)
+                           action=ACTION_STORE, store_id=store_id, store_status=store_status,
+                           bundle_id=bundle_id)
         self._start([item])
 
     @Property(bool, notify=changed)
@@ -1139,11 +1249,13 @@ class Restore4b(QObject):
     def footer(self) -> dict[str, object]:
         plan = self.selection.plan()
         bold, rest = plan.warning(self.source.noun)
-        if self.flow.last_plan is not None and self._checking_space:
+        if self._checking_space:
             bold, rest = "", "Проверяем место на телефоне…"
         if not self.source.online:
             bold, rest = "", OFFLINE_FOOTER
         return {
+            "filtered": self.selection.rail != "all" or bool(self.query.strip()),
+            "hidden": self.selection.hidden_selected(),
             "total": plan.total_text(),
             "free": plan.free_text(),
             "ratio": plan.ratio,
@@ -1164,17 +1276,20 @@ class Restore4b(QObject):
 
     @Slot()
     def closePicker(self) -> None:
+        self._cancel_preflight()
         self._picker_open = False
         self.selection.set_query("")
         self._refresh()
 
     @Slot(str)
     def toggle(self, key: str) -> None:
+        self._cancel_preflight()
         if self.selection.toggle(key):
             self._refresh()
 
     @Slot(str)
     def toggleGroup(self, group: str) -> None:
+        self._cancel_preflight()
         if group == GROUP_REGION and not any(i.selectable for i in self.selection.items if i.group == group):
             return
         self.selection.toggle_group(group)
@@ -1182,12 +1297,14 @@ class Restore4b(QObject):
 
     @Slot()
     def selectAll(self) -> None:
+        self._cancel_preflight()
         self.selection.select_visible(True)
         self._refresh()
 
     @Slot()
     def clearAll(self) -> None:
-        self.selection.select_visible(False)
+        self._cancel_preflight()
+        self.selection.clear_all()
         self._refresh()
 
     @Slot(str)
@@ -1228,7 +1345,9 @@ class Restore4b(QObject):
         """The big button of the home screen."""
 
         state = str(self._home.get("state", ""))
-        if state == STATE_DONE:
+        if state == STATE_INVENTORY_ERROR:
+            self.source.reload_device()
+        elif state == STATE_DONE:
             self.dismissDone()
         elif state in (STATE_STORE_MISMATCH, STATE_APPLE_REJECTED):
             self.flow.dismiss_store_problem()  # «На главный»
@@ -1253,71 +1372,67 @@ class Restore4b(QObject):
     def _start(self, chosen: list[RestoreItem]) -> None:
         if self._checking_space or self.flow.running or self._consent or not chosen:
             return
+        profile = self._profile()
+        # The poll thread can change devices before its queued changed signal
+        # reaches this controller. Never bind the old selection to that phone.
+        if isinstance(self.source, SessionSource) and (
+            not profile[0] or not profile[2] or profile[:2] != self._selected_profile
+            or self.source._inventory_profile != profile[:2]
+        ):
+            return
         self._checking_space = True
+        self._check_generation += 1
+        self._check_profile = profile
+        udid, email, _, signed, _ = self._check_profile
+        chosen = [replace(i, expected_udid=udid, expected_account=email if signed else "",
+                          license_allowed=False) for i in chosen]
         self._refresh()
-        threading.Thread(target=self._check_space, args=(chosen,), daemon=True, name="ui4b-space-check").start()
+        threading.Thread(target=self._check_space, args=(self._check_generation, chosen),
+                         daemon=True, name="ui4b-space-check").start()
 
-    def _check_space(self, chosen: list[RestoreItem]) -> None:
+    def _check_space(self, generation: int, chosen: list[RestoreItem]) -> None:
         try:
             space = self.source.fresh_space()
         except Exception:  # noqa: BLE001
             space = UNKNOWN_SPACE
-        try:
-            if not self.source.online:
-                raise LookupError("offline: nothing to look up (only offloaded ones go)")
-            owned = self.source.owned_store_ids()
-            prices = self.source.free_prices(license_candidates(chosen, owned))
-            record_prices(prices)
-        except Exception:  # noqa: BLE001 - unknown: the gate decides per app
-            owned, prices = None, {}
-        else:
+        if generation != self._check_generation:
+            return
+        owned, prices, counts = None, {}, (0, 0)
+        if self.source.online and any(i.action == ACTION_STORE for i in chosen):
             try:
-                chosen = self._with_region_status(chosen, owned, prices)
-            except Exception:  # noqa: BLE001 - no flag: the gate refuses an unknown price
-                pass
-        self._spaceChecked.emit((space, chosen, owned, prices))
-
-    def _with_region_status(
-        self,
-        chosen: list[RestoreItem],
-        owned: object,
-        prices: dict[str, object],
-    ) -> list[RestoreItem]:
-        """One region_probe for the apps whose price is still unknown.
-
-        «Поставить» on «Часто ищут» no longer waits for all 33 lookups. The
-        click classifies just that id, and a delisted card still goes through
-        the license gate.
-        """
-
-        owned_ids = set() if owned is None else {str(sid) for sid in owned}  # type: ignore[union-attr]
-        pending = [
-            item for item in chosen
-            if item.action == ACTION_STORE and item.store_id and not item.store_status
-            and item.store_id not in owned_ids and prices.get(item.store_id) is None
-        ]
-        if not pending:
-            return chosen
-        statuses = self.source.store_statuses([item.store_id for item in pending])
-        updated: list[RestoreItem] = []
-        for item in chosen:
-            status = statuses.get(item.store_id) if item in pending else None
-            if status is not None and is_attempt_status(status) and may_offer(item.store_id, status, None):
-                updated.append(replace(item, store_status=status_value(status)))
-            else:
-                updated.append(item)
-        return updated
+                owned = self.source.owned_store_ids()
+                ids = license_candidates(chosen, owned)
+                if ids:
+                    country = self.source._account_country()
+                    prices = self.source.free_prices(ids, country=country) if country else {}
+                    chosen = [replace(i, expected_country=country) if i.action == ACTION_STORE else i for i in chosen]
+                    if generation != self._check_generation:
+                        return
+                    if any(p == 0 for p in prices.values()):
+                        counts = self.source.license_counts()
+            except Exception:  # A missing price or unreadable journal permits downloads only.
+                prices = {}
+        self._spaceChecked.emit((generation, space, chosen, owned, prices, counts))
 
     def _start_after_space(self, payload: object) -> None:
+        generation, space, chosen, owned, prices, counts = payload  # type: ignore[misc]
+        if generation != self._check_generation or not self._checking_space:
+            return
+        if self._profile() != self._check_profile:
+            self._cancel_preflight()
+            self._refresh()
+            return
         self._checking_space = False
-        space, chosen, owned, prices = payload  # type: ignore[misc]
+        record_prices(prices)
         fresh = space if isinstance(space, DeviceSpace) else UNKNOWN_SPACE
         self.selection.set_space(fresh)
         if plan_space([i for i in chosen if i.selectable], fresh).blocked:
+            self._check_profile = None
             self.flow.begin(chosen, fresh)  # records the warning, starts nothing
             self._refresh()
             return
         if self._patches_missing:
+            self._check_profile = None
             # No free licenses on this ipatool: no consent sheet; what needs one
             # is listed in the summary, the rest goes as usual (gate refuses anyway).
             owned_ids = None if owned is None else {str(s) for s in owned}
@@ -1331,23 +1446,16 @@ class Restore4b(QObject):
             self._refresh()
             return
         plan = plan_licenses(chosen, owned, prices)
-        # The license sheet is not shown. A free license still goes through
-        # the gate (price, limits, journal). Paid apps stay out of the run.
-        self._begin(plan, CONTINUE, fresh)
-
-    def _show_consent(self) -> None:
-        # Read the journal every time the sheet is shown (another process may
-        # have written to it): the same numbers the gate will use.
-        assert self._consent_plan is not None
-        self._consent = consent_view(self._consent_plan, self.source.license_counts())
-        self._refresh()
+        if plan.k or (plan.paid and not plan.rest):
+            self._consent_plan = plan
+            self._consent_space = fresh
+            self._consent = consent_view(plan, counts, account=chosen[0].expected_account)
+            self._refresh()
+            return
+        self._begin(plan, OWNED_ONLY, fresh)
 
     def _begin(self, plan: LicensePlan, choice: str, space: DeviceSpace) -> None:
-        if choice == CONTINUE:
-            # tell the gate (memory only) which unknown-price apps region_probe flagged
-            flagged = {i.store_id: i.store_status for i in plan.need if i.store_status}
-            record_region_probe(flagged)
-            mark_attempted(flagged)  # one attempt per app per session (§1.14)
+        self._check_profile = None
         skipped = {"paid": [i.label for i in plan.paid]}
         if choice == OWNED_ONLY:
             skipped["no_license"] = [i.label for i in plan.need]
@@ -1359,9 +1467,11 @@ class Restore4b(QObject):
 
     def _consent_choice(self, choice: str) -> None:
         plan, space = self._consent_plan, self._consent_space
-        self._consent = {}
-        self._consent_plan = None
-        if plan is None or choice == CANCEL:
+        if choice == CONTINUE and not self._consent.get("canAcquire"):
+            return
+        stale = self._profile() != self._check_profile or self.flow.running
+        self._cancel_preflight()
+        if stale or plan is None or choice == CANCEL:
             self._refresh()
             return
         self._begin(plan, choice, space)
@@ -1385,10 +1495,13 @@ class Restore4b(QObject):
 
     @Slot()
     def stop(self) -> None:
+        self._cancel_preflight()
         self.flow.stop()
 
     @Slot()
     def dismissDone(self) -> None:
+        if self.flow.running:
+            return
         self._done_dismissed = True
         self.flow.queue.entries = []
         self._refresh()
@@ -1475,7 +1588,7 @@ class Restore4b(QObject):
         elif action == "picker":
             self.openPicker()
         elif action == "find":
-            self.finder.openWith("")
+            self.openFind("")
         elif action == "history":
             self.openHistory()
         elif action == "settings":
@@ -1503,9 +1616,7 @@ class Restore4b(QObject):
         session = getattr(self.source, "session", None)
         busy = bool(getattr(session, "purchasesBusy", False)) if session is not None else False
         note = str(getattr(session, "purchasesNote", "") or "") if session is not None else ""
-        failed = (
-            bool(note) and not busy and not note.startswith("Останов") and "обновлён" not in note
-        )
+        failed = bool(note) and not busy and "обновлён" not in note
         view = history_view(
             self.source.purchase_rows(),
             signed_in=bool(self.source.signed_in),
@@ -1518,8 +1629,18 @@ class Restore4b(QObject):
         view["query"] = self._history_query
         return view
 
+    @Slot(str)
+    def openFind(self, query: str) -> None:
+        if self.flow.running:
+            return
+        self._cancel_preflight()
+        self.finder.openWith(query)
+
     @Slot()
     def openHistory(self) -> None:
+        if self.flow.running:
+            return
+        self._cancel_preflight()
         self._history_open = True
         self._history_query = ""
         self._history_id_note = ""
@@ -1546,6 +1667,15 @@ class Restore4b(QObject):
         self._history_query = ""
         self._history_id_note = ""
         self.installFound(store_id, name)
+
+    @Slot(str, result=str)
+    def historyTarget(self, text: str) -> str:
+        """Preview only local data before the user submits a pasted ID."""
+        store_id = parse_store_id(text)
+        if not self.source.signed_in or not store_id:
+            return ""
+        name = name_for_store_id(self.source.purchase_rows(), store_id)
+        return f"ID {store_id} · {name or 'нет в загруженной истории'}"
 
     @Slot(str)
     def restoreByStoreId(self, text: str) -> None:
@@ -1666,14 +1796,17 @@ class Restore4b(QObject):
         path = QUrl(text).toLocalFile() if text.startswith("file:") else text
         if not path or not path.lower().endswith(".ipa") or self.flow.running:
             return
+        known = next((r for r in self.source.library_files() if r.get("path") == path), {})
+        try:
+            size = Path(path).stat().st_size
+        except OSError:
+            size = None
         item = RestoreItem(
-            key=f"ipa:{path}", name=Path(path).stem, group=GROUP_REMOVED, action=ACTION_IPA, ipa_path=path
+            key=f"ipa:{path}", name=str(known.get("name") or Path(path).stem),
+            group=GROUP_REMOVED, action=ACTION_IPA, ipa_path=path, size_bytes=size,
+            bundle_id=str(known.get("bundleId") or ""),
         )
-        plan = self.flow.begin([item], self.source.space())
-        if not plan.blocked:
-            self._picker_open = False
-            self._done_dismissed = False
-        self._refresh()
+        self._start([item])
 
     @Slot()
     def cancelLogin(self) -> None:
@@ -1719,11 +1852,22 @@ class Restore4b(QObject):
             self.finder.search(self.finder.query)
         self._refresh()
 
+    def _update_blocked(self) -> bool:
+        return bool(
+            self.flow.running or self._checking_space or self._consent
+            or self.source.files_note()[1]
+            or self.source.auth_phase in ("running", "checking", "need_code", "checking_code", "need_passphrase")
+        )
+
     @Slot()
     def checkUpdates(self) -> None:
         """The old window's check (updater.check_for_update) in a worker."""
 
         if self._update_busy:
+            return
+        if self._update_blocked():
+            self._update_text = "Сначала завершите текущую операцию."
+            self._refresh()
             return
         self._update_busy = True
         self._update_text = UPDATE_BUSY
@@ -1747,7 +1891,7 @@ class Restore4b(QObject):
         self._update_busy = False
         self._update_text = update_status(info)
         self._refresh()
-        if info is not None and getattr(info, "newer", False):
+        if info is not None and getattr(info, "newer", False) and not self._update_blocked():
             self.updateAvailable.emit(info)
 
     @Property("QVariantMap", notify=changed)
@@ -1783,25 +1927,36 @@ class Restore4b(QObject):
 
     @Slot()
     def confirmSignOut(self) -> None:
+        self._cancel_preflight()
         if self.flow.running:
             return
         self._signout_confirm = False
         self._account_open = False
         self._signin_open = False
-        self.flow.on_signed_out()
-        reset_attempt_session()  # §1.14: one attempt per Apple ID session
         self.source.sign_out()
+        if self.source.signed_in:
+            self._account_open = True
+        else:
+            self.flow.on_signed_out()
+            reset_attempt_session()  # §1.14: one attempt per Apple ID session
+            if self.source.auth_status.startswith("Выход выполнен не полностью"):
+                self._signin_open = True
+                self._adding_account = self._keychain_mode = False
         self._refresh()
 
     @Property("QVariantMap", notify=changed)
     def account(self) -> dict[str, object]:
-        return account_view(
+        view = account_view(
             open_=self._account_open,
             confirm=self._signout_confirm,
             email=self.source.account_email,
             running=self.flow.running,
             accounts=self.source.accounts(),
         )
+
+        if self.source.auth_status.startswith(("Дождитесь", "Не удалось открыть хранилище")):
+            view["signOutHint"] = self.source.auth_status
+        return view
 
     @Property("QVariantMap", notify=changed)
     def signIn(self) -> dict[str, object]:
@@ -1866,12 +2021,14 @@ def signin_view(
     checking = phase == "checking_code"
     code = phase == "need_code" or checking
     wrong_code = status == WRONG_CODE_TEXT  # auth-code-wrong → the password form
-    error = status if (status.startswith(WRONG_PASSWORD_PREFIX) or wrong_code) else ""
+    error = status if (
+        status.startswith((WRONG_PASSWORD_PREFIX, "Выход выполнен не полностью", "Не удалось подтвердить")) or wrong_code
+    ) else ""
     if keychain:
         title = "Открыть связку ключей"
         sub = (
             "Введите локальный пароль связки. Это <b>не пароль Apple ID</b>: "
-            "им зашифрована сохранённая сессия ipatool на этом компьютере."
+            "при первом входе задайте надёжный пароль связки. После выхода или смены аккаунта используйте прежний."
         )
     elif code:
         title = "Код подтверждения"
@@ -1885,7 +2042,7 @@ def signin_view(
     return {
         "open": open_,
         "phase": phase,
-        "busy": phase == "running" or checking,
+        "busy": phase in ("running", "checking") or checking,
         "code": code,
         "keychain": bool(keychain),
         "status": "" if (error or code) else status,
@@ -1900,9 +2057,8 @@ def signin_view(
         "hint": CODE_HINT if (code or wrong_code) else "",
         "codePlaceholder": "Код из 6 цифр",  # Windows: one plain field instead of cells
         "fine": (
-            "Пароль связки передаётся ipatool через закрытый stdin-канал и хранится только в памяти до закрытия AppRestore."
-            if keychain else
-            "Пароль уходит только в Apple. Программа его не хранит; вход остаётся на этом компьютере, в связке ключей."
+            "Пароль связки нужен только на этом компьютере. Он остаётся в памяти до выхода или закрытия AppRestore."
+            if keychain else LOGIN_NOTICE
         ),
         "go": (
             "Открываем…" if phase == "running" else "Открыть"
@@ -1939,13 +2095,13 @@ def account_view(
         "others": others,
         "addAccount": "Добавить Apple ID",
         "switchEnabled": not running,
-        "fine": "Пароль уходит только в Apple. Программа его не хранит; вход остаётся на этом компьютере, в связке ключей.",
+        "fine": "Пароль для входа отправляется в Apple. В связке ключей сохраняются токен сессии и данные аккаунта.",
         "signOut": "Выйти",
         "signOutEnabled": not running,
         "signOutHint": "Дождитесь конца установки" if running else "",
         "confirm": bool(confirm and open_ and not running),
         "confirmTitle": "Выйти из Apple ID?",
-        "confirmText": "Приложения на iPhone останутся. Чтобы вернуть новые, нужно будет войти снова.",
+        "confirmText": "Локальная сессия этого Apple ID, привязки устройств и список покупок будут удалены. Приложения на iPhone, файлы IPA и другие аккаунты останутся.",
         "confirmGo": "Выйти",
         "confirmCancel": "Отмена",
     }

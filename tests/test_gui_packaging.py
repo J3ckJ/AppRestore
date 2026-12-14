@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ICONS = ROOT / "packaging" / "icons"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
-GUI_NAMES = ("AppRestore-GUI-Windows.zip", "AppRestore-GUI-macOS.zip")
+GUI_NAMES = ("AppRestore-GUI-Windows-safe.zip", "AppRestore-GUI-macOS.zip")
 INTEL_MAC_NAME = "AppRestore-GUI-macOS-Intel.zip"
 
 
@@ -71,10 +71,10 @@ def test_release_builds_both_gui_apps_and_publishes_them_with_checksums():
     assert workflow.count("python packaging/package_gui.py --out gui-dist --expect-version") == 2
     publish = workflow.split("  publish:\n", 1)[1]
     assert "      - gui-windows\n" in publish and "      - gui-macos\n" in publish
-    assert 'gui_windows="AppRestore-GUI-Windows.zip"' in publish
+    assert 'gui_windows="AppRestore-GUI-Windows-safe.zip"' in publish
     assert 'gui_macos="AppRestore-GUI-macOS.zip"' in publish
     assert f'gui_macos_intel="{INTEL_MAC_NAME}"' in publish
-    assert '== 10 ]]' in publish
+    assert '== 13 ]]' in publish
     assert (
         'sha256sum "$gui_windows" "$gui_macos" "$gui_macos_intel" '
         '"$cli_windows" "$cli_macos" "$cli_macos_intel" >> SHA256SUMS.txt'

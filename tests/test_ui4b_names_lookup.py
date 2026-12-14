@@ -87,7 +87,7 @@ def test_vendored_module_is_the_announced_one() -> None:
     import hashlib
 
     data = (REPO / "apprestore_core" / "app_names.py").read_bytes()
-    assert hashlib.sha256(data).hexdigest() == "15f5581c535278b08dff660d911df3f0c56249c4a0ee167856aa1d759f3846d5"
+    assert hashlib.sha256(data).hexdigest() == "3ed899c6c4b88884941fd51b94ce84531589afbe2dbebb0a917c9d15b03fb540"
     assert NL.vendored_display_names() is not None
 
 

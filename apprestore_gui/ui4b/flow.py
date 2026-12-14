@@ -34,7 +34,7 @@ from apprestore_core.ipatool_api import MESSAGES_RU, SESSION_CODES, ErrorCode, c
 from apprestore_core.license_gate import is_limit_refusal, is_needs_patched, is_store_mismatch, is_store_refusal
 
 from apprestore_gui.ui4b.catalog import ACTION_IPA, ACTION_OFFLOADED, ACTION_STORE, RestoreItem
-from apprestore_gui.ui4b.queue import CURRENT, LIMIT_ERROR, WAIT, RestoreQueue
+from apprestore_gui.ui4b.queue import LIMIT_ERROR, RestoreQueue
 from apprestore_gui.ui4b.component import COMPONENT_NOTE
 from apprestore_gui.ui4b.space import DeviceSpace, SpacePlan, plan_space
 
@@ -75,11 +75,11 @@ def is_apple_rejected(text: str) -> bool:
 
 
 class Backend(Protocol):
-    def restore_offloaded(self, keys: list[str]) -> None: ...
+    def restore_offloaded(self, keys: list[str], **context: object) -> bool | None: ...
 
-    def install_store(self, store_id: str) -> None: ...
+    def install_store(self, store_id: str, **context: object) -> bool | None: ...
 
-    def install_ipa(self, path: str) -> None: ...
+    def install_ipa(self, path: str, **context: object) -> bool | None: ...
 
 
 class RestoreFlow:
@@ -88,7 +88,7 @@ class RestoreFlow:
         self.queue = RestoreQueue()
         self.on_change = on_change
         self.last_plan: SpacePlan | None = None
-        self._batch: set[str] = set()
+        self._offloaded_ok = False
         self._started: set[str] = set()
         #: The run was dropped because Apple wants the user to sign in again.
         self.needs_signin = False
@@ -115,13 +115,17 @@ class RestoreFlow:
     ) -> SpacePlan:
         """Check space with fresh numbers; start only when it is not over."""
 
-        chosen = [item for item in items if item.selectable]
+        unique: dict[str, RestoreItem] = {}
+        for item in items:
+            if item.selectable and item.key:
+                unique.setdefault(item.key, item)
+        chosen = list(unique.values())
         plan = plan_space(chosen, space)
         self.last_plan = plan
         if plan.blocked or self.queue.active:
             self.on_change()
             return plan
-        self._batch = set()
+        self._offloaded_ok = False
         self._started = set()
         self.needs_signin = False
         self.queue.start(chosen, skipped)
@@ -131,68 +135,72 @@ class RestoreFlow:
 
     def _kick(self) -> None:
         entry = self.queue.current()
-        if entry is None:
+        if entry is None or self.queue.stopped:
             return
         item = entry.item
         if item.key in self._started:
             return
+        self._started.add(item.key)
+        context: dict[str, object] = {}
+        if item.expected_udid:
+            context["expected_udid"] = item.expected_udid
+        if item.expected_account:
+            context["expected_account"] = item.expected_account
         if item.action == ACTION_OFFLOADED:
-            # One call for every offloaded app still waiting: QuickSession
-            # restores them in order and reports each through appRestored.
-            keys = [
-                e.item.key
-                for e in self.queue.entries
-                if e.item.action == ACTION_OFFLOADED and e.state in (WAIT, CURRENT)
-            ]
-            self._batch = set(keys)
-            self._started.update(keys)
-            self.backend.restore_offloaded(keys)
+            # One worker per item. Stop can take effect before the next dispatch.
+            self._offloaded_ok = False
+            accepted = self.backend.restore_offloaded([item.key], **context)
         elif item.action == ACTION_STORE:
-            self._started.add(item.key)
-            self.backend.install_store(item.store_id)
+            if item.expected_country:
+                context["expected_country"] = item.expected_country
+            if item.bundle_id:
+                context["expected_bundle_id"] = item.bundle_id
+            if item.license_allowed:
+                context["acquire"] = True
+            accepted = self.backend.install_store(item.store_id, **context)
         elif item.action == ACTION_IPA:
-            self._started.add(item.key)
-            self.backend.install_ipa(item.ipa_path)
+            if item.bundle_id:
+                context["expected_bundle_id"] = item.bundle_id
+            accepted = self.backend.install_ipa(item.ipa_path, **context)
         else:
-            self.queue.settle(item.key, False, "Нечем вернуть")
-            self._kick()
-
-    # -- QuickSession signals ------------------------------------------------
+            accepted = False
+        if accepted is False and self.queue.current() is entry:
+            self.queue.stop()
+            self.queue.settle(item.key, False, "Устройство или аккаунт изменились либо идёт другая операция.")
 
     def on_progress(self, percent: int, text: str) -> None:
         self.queue.progress(percent, text)
         self.on_change()
 
     def on_app_restored(self, key: str) -> None:
-        self._batch.discard(key)
-        self.queue.settle(key, True)
-        self._kick()
-        self.on_change()
+        entry = self.queue.current()
+        if entry and entry.item.action == ACTION_OFFLOADED and entry.item.key == key:
+            # Wait for restoreSettled, which releases the worker's busy flag.
+            self._offloaded_ok = True
 
     def on_restore_settled(self, errors: str) -> None:
-        """End of the offloaded batch: whatever did not report back failed."""
-
-        if self.queue.entries and needs_signin(errors):
+        entry = self.queue.current()
+        if entry is None or entry.item.action != ACTION_OFFLOADED:
+            return
+        if needs_signin(errors):
             self.interrupt_for_signin()
             return
-        lines = [line for line in (errors or "").splitlines() if line.strip()]
-        for key in list(self._batch):
-            entry = self.queue._find(key)
-            if entry is None or entry.state not in (WAIT, CURRENT):
-                continue
-            text = next((line.split(": ", 1)[-1] for line in lines if line.startswith(entry.item.name)), "")
-            self.queue.settle(key, False, text or (lines[0] if lines else "Не получилось"))
-        self._batch = set()
+        ok = self._offloaded_ok and not errors
+        self.queue.settle(entry.item.key, ok, errors or "Установка не подтвердилась")
         self._kick()
         self.on_change()
 
     def on_install_settled(self, store_id: str, ok: bool, text: str) -> None:
+        entry = self.queue.current()
+        if not entry or not store_id or entry.item.action not in (ACTION_STORE, ACTION_IPA):
+            return
+        expected = entry.item.ipa_path if entry.item.action == ACTION_IPA else entry.item.store_id
+        if store_id != expected:
+            return
         if not ok and self.queue.entries and is_store_mismatch(text):
-            entry = self.queue._find(store_id) or self.queue.current()
             self.interrupt_for_store_mismatch(entry.item.label if entry else "")
             return
         if not ok and self.queue.entries and is_apple_rejected(text):
-            entry = self.queue._find(store_id) or self.queue.current()
             self.interrupt_for_apple_rejected(store_id, entry.item if entry else None)
             return
         if not ok and self.queue.entries and needs_signin(text):
@@ -230,7 +238,7 @@ class RestoreFlow:
         """Drop the run: no queue, no done screen, nothing kept to resume."""
 
         self.queue = RestoreQueue()
-        self._batch = set()
+        self._offloaded_ok = False
         self._started = set()
         self.needs_signin = True
         self.on_change()
@@ -253,7 +261,7 @@ class RestoreFlow:
         """-128: drop the run; nothing is retried by itself."""
 
         self.queue = RestoreQueue()
-        self._batch = set()
+        self._offloaded_ok = False
         self._started = set()
         relogged = self.account_email.casefold() in self._relogged_for_store
         self.store_problem = "unavailable" if relogged else "mismatch"
@@ -265,7 +273,7 @@ class RestoreFlow:
         is marked for this session only. Not a region problem: no group change."""
 
         self.queue = RestoreQueue()
-        self._batch = set()
+        self._offloaded_ok = False
         self._started = set()
         if store_id:
             self.apple_rejected.add(str(store_id))
@@ -298,6 +306,11 @@ class RestoreFlow:
         before = self._account
         self._account = (bool(signed_in), auth_phase, bool(relogin))
         if email:
+            if self.account_email and self.account_email.casefold() != email.casefold():
+                self.apple_rejected.clear()
+                self.store_problem = ""
+                self.store_problem_name = ""
+                self.store_problem_app = ""
             self.account_email = email
         if relogin and self.queue.active:
             self.interrupt_for_signin()

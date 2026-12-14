@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from apprestore_core.known_apps import parse_app_store_id
+
 TITLE = "Восстановить из истории"
 CLOSE = "Закрыть"
 ACTION = "Восстановить"
@@ -22,10 +24,6 @@ EMPTY_TEXT = "В этом Apple ID пока нет покупок"
 NO_MATCH = "В истории нет такого названия"
 LOADING = "Загружаем историю покупок…"
 FAILED = "Историю покупок не удалось обновить."
-
-# App Store adam ids are 8–12 digits. A pasted card link looks like …/id492224193.
-_STORE_ID = re.compile(r"[1-9]\d{7,11}")
-_ID_LINK = re.compile(r"(?i)(?:^|[^a-z0-9])id([1-9]\d{7,11})(?!\d)")
 
 
 def _purchase_word(count: int) -> str:
@@ -44,13 +42,9 @@ def parse_store_id(text: object) -> str:
     raw = str(text or "").strip()
     if not raw:
         return ""
-    compact = re.sub(r"\s+", "", raw)
-    if _STORE_ID.fullmatch(compact):
-        return compact
-    found = _ID_LINK.findall(raw)
-    if len(found) == 1:
-        return found[0]
-    return ""
+    if re.fullmatch(r"[0-9 ]+", raw):
+        raw = raw.replace(" ", "")
+    return parse_app_store_id(raw) or ""
 
 
 def name_for_store_id(items: list[dict[str, object]], store_id: str) -> str:
@@ -151,8 +145,8 @@ def history_view(
     rows = _rows(items, query) if signed_in else []
     if not signed_in:
         empty, empty_link = SIGNIN_TEXT, SIGNIN_LINK
-    elif busy and not rows:
-        empty, empty_link = "", ""
+    elif (busy or failed) and not rows:
+        empty, empty_link = "", "Повторить" if failed and not busy else ""
     elif query.strip() and not rows:
         empty, empty_link = NO_MATCH, ""
     elif not rows:

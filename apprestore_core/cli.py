@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import __version__
+from .account_state import LOGIN_NOTICE, account_email, session_lock
 from .catalog import CatalogError
 from .command import CommandError
+from .ipatool_api import scrub_line
 from .ipa import IpaError
 from .ipa import validate_bundle_id
 from .known_apps import parse_app_store_id, remember_known_app
@@ -222,17 +224,13 @@ def _json_dump(value: Any) -> None:
 
 
 def _print_login_notice() -> None:
-    """Предупредить о том, что вход теперь может быть долгим.
-
-    ipatool 2.4+ подписывает авторизацию App Store через SAP: перед вопросом
-    про пароль он поднимает SAP-подписчик и на первом входе докачивает его
-    рантайм. Без этой строки пауза выглядит как зависание.
-    """
-    print("Вход в Apple ID через ipatool (пароль/2FA/passphrase — в его запросах)…")
-    print("Первый вход дольше обычного: ipatool готовит SAP-подписчик и качает")
-    print("его рантайм. Не прерывайте — это может занять несколько минут.")
+    """Shown before any interactive login, including JSON mode."""
+    print(LOGIN_NOTICE, file=sys.stderr, flush=True)
+    print("При смене аккаунта и после выхода используйте прежний пароль локальной связки ipatool.",
+          file=sys.stderr, flush=True)
 
 
+@session_lock()
 def _ensure_auth(
     service: AppRestoreService,
     email: str | None,
@@ -240,15 +238,21 @@ def _ensure_auth(
     noninteractive: bool = False,
 ) -> None:
     print("Проверка входа ipatool…")
+    if email is not None and "@" not in email.strip():
+        raise AppRestoreError("a valid Apple ID email is required")
     if service.tools.ipatool_authenticated():
+        if email is not None:
+            actual = account_email(service.tools.ipatool_auth_info())
+            if not actual or actual.casefold() != email.strip().casefold():
+                raise AppRestoreError("Активный Apple ID не совпадает с --email или не подтверждён. "
+                                      "Выполните apprestore auth для нужного аккаунта.")
+            service.note_account(actual)
         print("ipatool: вход уже выполнен.")
         return
     if not email and noninteractive:
         raise AppRestoreError(
             "ipatool is not authenticated; authenticate first or pass --email"
         )
-    if not email:
-        email = input("Apple ID email: ").strip()
     _print_login_notice()
     service.authenticate(email)
     print("ipatool: вход выполнен.")
@@ -276,7 +280,7 @@ def _command_setup(service: AppRestoreService, json_output: bool) -> int:
         notes.extend(service.tools.ensure_windows_bridge())
     else:
         notes.append(
-            "On macOS reinstall from the signed release bootstrap or run "
+            "On macOS reinstall from the verified release bootstrap or run "
             "./apprestore.sh setup from a source checkout."
         )
 
@@ -389,6 +393,8 @@ def _command_restore(
         print("Cancelled.")
         return 0
 
+    if email is not None:
+        _ensure_auth(service, email, noninteractive=noninteractive)
     ok = 0
     failed = 0
     for index in selected:
@@ -652,6 +658,15 @@ def _command_restore_missing(
     acquire_license: bool = False,
     noninteractive: bool = False,
 ) -> int:
+    if selection is not None and not selection.strip() and noninteractive:
+        raise AppRestoreError("selection cannot be empty in machine-readable restore-missing")
+    for option, value in (("--select", selection), ("--bundle-id", bundle_id), ("--store-id", store_id)):
+        if value is not None and not value.strip():
+            raise AppRestoreError(f"{option} не может быть пустым")
+    if selection is not None and (bundle_id is not None or store_id is not None):
+        raise AppRestoreError("--select нельзя использовать вместе с --bundle-id или --store-id")
+    if noninteractive and selection is None and bundle_id is None and store_id is None:
+        raise AppRestoreError("В режиме JSON укажите приложение")
     device = _pick_device(service, udid, noninteractive=noninteractive)
     print(f"Device: {device.name}, iOS {device.ios_version}")
 
@@ -713,6 +728,8 @@ def _command_restore_missing(
         print("Cancelled.")
         return 0
 
+    if email is not None:
+        _ensure_auth(service, email, noninteractive=noninteractive)
     ok = 0
     failed = 0
     for app in targets:
@@ -902,10 +919,8 @@ def _run_menu(service: AppRestoreService) -> int:
             elif choice == "4":
                 _menu_devices_and_doctor(service)
             elif choice.lower() == "a":
-                email = input("Apple ID email: ").strip()
-                if email:
-                    _print_login_notice()
-                    service.authenticate(email)
+                _print_login_notice()
+                service.authenticate(None)
             elif choice.lower() == "b":
                 _command_setup(service, json_output=False)
             elif choice == "0":
@@ -1018,7 +1033,7 @@ def _error_text(exc: BaseException) -> str:
 
     if is_store_mismatch(str(exc)):
         return f"{STORE_MISMATCH_TEXT}\n  {STORE_MISMATCH_CLI_HINT}"
-    return str(exc)
+    return scrub_line(str(exc))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1028,10 +1043,10 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(raw_argv)
     except CliUsageError as exc:
         if "--json" in raw_argv:
-            _json_dump({"error": str(exc)})
+            _json_dump({"error": scrub_line(str(exc))})
         else:
             exc.parser.print_usage(sys.stderr)
-            print(f"{exc.parser.prog}: error: {exc}", file=sys.stderr)
+            print(f"{exc.parser.prog}: error: {scrub_line(str(exc))}", file=sys.stderr)
         return 2
 
     try:
@@ -1064,12 +1079,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.json and not args.email:
                 raise AppRestoreError("--email is required with --json auth")
-            email = args.email or input("Apple ID email: ").strip()
-            if not args.json:
-                _print_login_notice()
-            service.authenticate(email)
+            _print_login_notice()
+            service.authenticate(args.email)
             if args.json:
-                _json_dump({"authenticated": True, "email": email})
+                _json_dump({"authenticated": True})
             return 0
         if args.command == "download":
             output_context = redirect_stdout(sys.stderr) if args.json else nullcontext()
@@ -1193,7 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
         OSError,
     ) as exc:
         if args.json:
-            payload: dict[str, str] = {"error": str(exc)}
+            payload: dict[str, str] = {"error": scrub_line(str(exc))}
             if is_store_mismatch(str(exc)):
                 payload["message"] = STORE_MISMATCH_TEXT
                 payload["hint"] = "apprestore auth --revoke; apprestore auth --email <Apple ID>"

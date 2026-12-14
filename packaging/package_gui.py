@@ -5,7 +5,7 @@ Used by both .github/workflows/gui-build.yml (branch builds) and
 zip that the in-app updater will later download.
 
 Steps: bundle pinned ipatool -> (macOS) ad-hoc re-sign -> run --self-test ->
-check version -> zip as AppRestore-GUI-Windows.zip / AppRestore-GUI-macOS.zip
+check version -> zip as AppRestore-GUI-Windows-safe.zip / AppRestore-GUI-macOS.zip
 -> unpack the zip with the updater's own code and run --update-health-check
 on the unpacked copy.
 

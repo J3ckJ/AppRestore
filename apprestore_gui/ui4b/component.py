@@ -18,7 +18,7 @@ from apprestore_gui.ui4b.catalog import ACTION_NONE, ACTION_STORE, GROUP_REGION,
 COMPONENT_NOTE = "Нужен дополнительный компонент"
 HOWTO_LINK = "Как установить"
 DETAILS_LINK = "Подробнее"
-QUIET_TEXT = "Удалённые из App Store пока не вернуть: нужен дополнительный компонент."
+QUIET_TEXT = "Для получения новых лицензий нужен дополнительный компонент."
 #: The quiet line under the button (02/01 spec): the link is inline, bold.
 QUIET_LINE = f'{QUIET_TEXT} <a href="{HOWTO_LINK}"><b>{HOWTO_LINK}</b></a>' 
 
@@ -34,7 +34,7 @@ def details_text(missing: Iterable[str]) -> str:
     }
     parts = [what[name] for name in missing if name in what] or ["без нужных дополнений"]
     return (
-        "Для удалённых из App Store AppRestore использует ipatool со своими дополнениями. "
+        "Для получения лицензий AppRestore использует ipatool с дополнениями. "
         "Сейчас установлен ipatool " + " и ".join(parts) + ". Поэтому новые лицензии "
         "не берутся. Сгруженные и уже купленные приложения это не затрагивает."
     )

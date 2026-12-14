@@ -238,7 +238,7 @@ def test_bundle_ipatool_pins_match_installers() -> None:
     import importlib.util
     from pathlib import Path
 
-    from apprestore_core.tools import IPATOOL_VERSION, IPATOOL_WINDOWS_AMD64_ARCHIVE_SHA256
+    from apprestore_core.tools import IPATOOL_VERSION, IPATOOL_BUILD
 
     root = Path(__file__).parents[1]
     spec = importlib.util.spec_from_file_location("fetch_ipatool", root / "packaging" / "fetch_ipatool.py")
@@ -247,10 +247,11 @@ def test_bundle_ipatool_pins_match_installers() -> None:
     spec.loader.exec_module(module)
 
     assert module.IPATOOL_VERSION == IPATOOL_VERSION
-    assert module.ARCHIVE_SHA256["windows-amd64"] == IPATOOL_WINDOWS_AMD64_ARCHIVE_SHA256
-    mac = (root / "install-macos.sh").read_text(encoding="utf-8")
-    assert f'IPATOOL_MACOS_ARM64_SHA256="{module.ARCHIVE_SHA256["macos-arm64"]}"' in mac
-    assert f'IPATOOL_MACOS_AMD64_SHA256="{module.ARCHIVE_SHA256["macos-amd64"]}"' in mac
+    assert module.IPATOOL_BUILD == IPATOOL_BUILD
+    workflow = (root / ".github/workflows/release.yml").read_text()
+    assert "python packaging/pin_helpers.py helpers" in workflow
+    assert "ipatool-2.8.1-apprestore/" not in (root / "install-macos.sh").read_text()
+    assert "ipatool-2.8.1-apprestore/" not in (root / "install-windows.ps1").read_text(encoding="utf-8")
 
 
 def test_windowed_app_without_console_gets_null_streams(monkeypatch):

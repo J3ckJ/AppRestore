@@ -42,6 +42,8 @@ ROOT_FILES = [
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "docs/RELEASING.md",
+    "docs/IPATOOL-AUDIT.md",
+    "docs/RUN-FROM-SOURCE.md",
     "install-macos.sh",
     "install-windows.ps1",
     "LICENSE",
@@ -78,6 +80,7 @@ def release_files() -> list[Path]:
     files.extend(sorted((ROOT / "tests").glob("*.py")))
     files.extend(ROOT / name for name in SCRIPT_FILES)
     files.extend(ROOT / name for name in REQUIREMENT_FILES)
+    files.extend(sorted((ROOT / "requirements/wheels").glob("cryptography-*.whl")))
     return files
 
 
@@ -103,7 +106,8 @@ def validate(files: list[Path]) -> None:
             or ".env" in relative.parts
         ):
             raise SystemExit(f"forbidden release path: {relative}")
-        if path.lstat().st_size > 2 * 1024 * 1024:
+        intel = relative.parent.as_posix() == "requirements/wheels" and path.name.startswith("cryptography-")
+        if path.lstat().st_size > (16 if intel else 2) * 1024 * 1024:
             raise SystemExit(f"unexpectedly large release file: {relative}")
 
 
@@ -194,12 +198,16 @@ def validate_dependency_locks() -> None:
                     f"{label} dependency lock has an unhashed requirement: "
                     f"{requirement}"
                 )
+    for native in (ROOT / "requirements/wheels").glob("cryptography-*.whl"):
+        digest = hashlib.sha256(native.read_bytes()).hexdigest()
+        if not re.search(r"(?m)^cryptography==50\.0\.0 --hash=sha256:" + digest + r" ", runtime):
+            raise SystemExit("unverified native wheel")
     if "pymobiledevice3==10.1.0" not in runtime:
         raise SystemExit("runtime lock does not pin pymobiledevice3 10.1.0")
     if "pytest==9.0.3" not in tests:
         raise SystemExit("test lock does not pin pytest 9.0.3")
     if (
-        "setuptools==83.0.0" not in wheel_build
+        "setuptools==84.2.1" not in wheel_build
         or "wheel==0.46.3" not in wheel_build
     ):
         raise SystemExit("wheel-build lock does not pin the rebuild toolchain")

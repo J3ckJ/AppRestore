@@ -1,41 +1,34 @@
-"""The one license gate for every front end (Qt Quick, Widgets, CLI).
+"""Shared license decision for explicit, account-bound free acquisitions.
 
-``ipatool purchase`` is an App Store transaction that cannot be undone.
-AppRestore sends it only from here, and only like this:
-
-1. A read-only ``attempt()`` first. If the app is already on the Apple ID,
-   nothing else happens.
-2. Only when Apple answers "license is required": the account's country from
-   ``auth info`` (``countryCode``, else ``storeFront``). Unknown country:
-   refusal, no guessing. Then public iTunes lookup of the price in exactly
-   that country. Unknown or non-zero price: refusal.
-3. Shared limit, 5 in 24 h and 15 total, over ``licenses_acquired.jsonl``
-   (Макс's ``license_guard`` via ``license_journal``). The limit check, the
-   purchase and its journal line run under one cross-process file lock
-   (``license_journal.acquire_and_record`` → Макс's ``acquire_and_record``,
-   ``<journal>.lock``); the download runs after it is released.
-4. ``notify(LICENSE_NOTICE)`` — «Приложение будет добавлено на ваш Apple ID, если Apple его выдаст.»
-5. A separate ``ipatool purchase`` with a one-shot ``PurchaseGrant`` (R2:
-   ``download`` never carries ``--purchase``).
-   * success → journal ``acquired`` right away;
-   * network error / timeout / unknown answer → journal ``purchase_uncertain``
-     (counts toward the limit: the transaction may have gone through);
-   * explicit refusal from Apple (paid, unavailable, not signed in, …) →
-     no journal line, the error goes up.
-6. The read-only ``attempt()`` again; if it fails the journal line becomes
-   ``acquired_download_failed``.
+Downloads always run without a purchase. Only a clear missing-license
+response can proceed to a fresh price and account check. An unknown or
+nonzero price, conflicting app identity, or stale account stops the request.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, TypeVar
 
+from .account_state import session_lock
 from .command import CommandError
-from .error_signal import _AUTH, _LICENSE, _NETWORK, _REGION, _UNAVAILABLE, is_license_missing
+from .error_signal import (
+    _AUTH,
+    _LICENSE,
+    _NETWORK,
+    _REGION,
+    _UNAVAILABLE,
+    is_license_missing,
+)
+from .ipa import validate_bundle_id
 from .ipatool_api import MESSAGES_RU, ErrorCode, classify_error
-from .license_guard import DEFAULT_DAILY_LIMIT, DEFAULT_TOTAL_LIMIT, default_journal_path
+from .license_guard import (
+    DEFAULT_DAILY_LIMIT,
+    DEFAULT_TOTAL_LIMIT,
+    default_journal_path,
+)
 from .license_journal import (
     ACQUIRED_DOWNLOAD_FAILED,
     PreflightBlocked,
@@ -45,7 +38,8 @@ from .license_journal import (
     update_status,
 )
 from .purchase_grant import _mint
-from .service import AppRestoreError
+from .service import AppRestoreError, DownloadLicenseMissing
+from .storefronts import account_country, country_from_storefront
 
 T = TypeVar("T")
 
@@ -61,7 +55,7 @@ UNKNOWN_COUNTRY_TEXT = (
 
 # Apple (or ipatool before sending anything) said no: no transaction happened.
 _EXPLICIT_REFUSAL = _AUTH + _REGION + _UNAVAILABLE + _LICENSE + (
-    "failed to purchase",
+    "failed to purchase app: paid app",
     "purchasing paid apps",
     "paid app",
     "app not found",
@@ -156,11 +150,14 @@ def journal_path() -> Path:
 def lookup_offer(store_id: str, countries: tuple[str, ...]) -> dict[str, object] | None:
     """Price lookup in the given countries only: no fallback list for prices."""
 
-    from .catalog import lookup_itunes_offer
+    from .catalog import OfferUnavailable, lookup_itunes_offer
 
     if not countries:
         return None
-    return lookup_itunes_offer(store_id, countries=tuple(countries))
+    try:
+        return lookup_itunes_offer(store_id, countries=tuple(countries), explain=True)
+    except OfferUnavailable as exc:
+        raise LicenseDenied(str(exc)) from None
 
 
 def refusal_text(verdict: Verdict) -> str:
@@ -185,10 +182,10 @@ def refusal_text(verdict: Verdict) -> str:
 def purchase_outcome(exc: BaseException) -> str:
     """``refused`` (Apple clearly said no) or ``uncertain`` (may have gone through)."""
 
-    if isinstance(exc, (ValueError, LicenseDenied)):
+    if isinstance(exc, LicenseDenied):
         return "refused"
     text = str(exc).casefold()
-    if "purchase response unconfirmed" in text:
+    if any(fragment in text for fragment in ("purchase response unconfirmed", "eof", "connection reset", "broken pipe", "request failed")):
         return "uncertain"
     if isinstance(exc, CommandError) and "command not found" in text:
         return "refused"
@@ -204,9 +201,30 @@ def purchase_outcome(exc: BaseException) -> str:
     # lost, so it is uncertain even with that prefix.
     if any(hint in text for hint in _NETWORK):
         return "uncertain"
-    if any(hint in text for hint in _EXPLICIT_REFUSAL):
+    if any(hint in text for hint in _EXPLICIT_REFUSAL if not hint.isdigit()) or re.search(r"\b(?:2059|9610)\b", text):
         return "refused"
     return "uncertain"
+
+
+class _AlreadyOwned(PurchaseRefused):
+    """No new acquisition, retry the read-only download without charging a slot."""
+
+
+def _live_profile(tools: Any, expected: str) -> tuple[str, str]:
+    try:
+        info = tools.ipatool_auth_info() or {}
+        country = account_country(info)
+        raw_storefront = info.get("storeFront")
+        storefront = country_from_storefront(raw_storefront)
+        raw_email = info.get("email")
+        email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
+    except Exception as exc:
+        raise LicenseDenied("Не удалось проверить активный Apple ID.") from exc
+    if not country or (raw_storefront and country != storefront):
+        raise LicenseDenied(UNKNOWN_COUNTRY_TEXT)
+    if not email or (expected and email != expected):
+        raise LicenseDenied("Не удалось подтвердить выбранный Apple ID. Войдите заново.")
+    return email, country
 
 
 def run_with_free_license(
@@ -214,84 +232,95 @@ def run_with_free_license(
     attempt: Callable[[], T],
     *,
     tools: Any,
-    acquire: bool = True,
+    acquire: bool = False,
+    expected_bundle_id: str = "",
+    expected_account: str = "",
+    expected_country: str = "",
     lookup: Callable[[str, tuple[str, ...] | None], dict[str, object] | None] | None = None,
     journal: Path | None = None,
     notify: Callable[[str], None] | None = None,
     mode: str | None = "gui",
 ) -> T:
-    """See the module docstring. ``attempt`` must never take a license itself."""
+    """Run a download. Only the caller can opt in to an additional acquisition."""
 
     try:
         return attempt()
-    except Exception as exc:
-        if not acquire or not is_license_missing(str(exc)):
+    except DownloadLicenseMissing as exc:
+        if acquire is not True or not is_license_missing(str(exc), store_id=store_id):
             raise
         missing = exc
 
     store_id = str(store_id or "").strip()
-    # Макс's capability preflight (client.license_preflight): passed to
-    # acquire_and_record, which runs it before the journal lock — an ipatool
-    # without AppRestore's patches never reaches purchase, nothing is journaled.
+    if not re.fullmatch(r"[1-9][0-9]{0,11}", store_id):
+        raise LicenseDenied("Не удалось подтвердить номер приложения.") from missing
     preflight = getattr(tools, "license_preflight", None)
-    preflight = preflight if callable(preflight) else None
-    country = ""
+    result = preflight() if callable(preflight) else False
+    if result is not None and result is not True:
+        raise LicenseDenied(NEEDS_PATCHED_IPATOOL_TEXT) from missing
+    expected = (expected_account or getattr(tools, "expected_account", "") or "").strip().lower()
+    account, country = _live_profile(tools, expected)
+    if expected_country and country != expected_country.lower():
+        raise LicenseDenied("Изменился магазин аккаунта. Подтвердите действие заново.")
     try:
-        country = str(tools.account_country() or "").strip().lower()
-    except Exception:  # noqa: BLE001 - unknown country
-        country = ""
-    if not country:
-        # No guessing: a wrong storefront means a wrong price (Евгений's
-        # account is US, the old fallback said RU). On an unpatched ipatool
-        # the reason is the build, say so (same preflight, nothing else runs).
-        reason = preflight() if preflight is not None else None
-        if reason:
-            raise LicenseDenied(NEEDS_PATCHED_IPATOOL_TEXT) from missing
-        raise LicenseDenied(UNKNOWN_COUNTRY_TEXT) from missing
-    # Country code only, in the log. The license sentence itself stays as it is.
-    print(f"  license: store={store_id} country={country}")
-    offer: dict[str, object] | None = None
-    if store_id.isdigit():
-        try:
-            offer = (lookup or lookup_offer)(store_id, (country,))
-        except Exception:  # noqa: BLE001 - no price means no license
-            offer = None
+        offer = (lookup or lookup_offer)(store_id, (country,))
+    except LicenseDenied:
+        raise
+    except Exception:  # noqa: BLE001 - no verified offer, no license
+        offer = None
     price = offer.get("price") if offer else None
-    from .delisted_attempt import max_known_price
-
-    if price is None or isinstance(price, (int, float)):
-        # Макс §1.14 п.2: MAX of the account lookup and region_probe's reference
-        # prices; any > 0 makes the guard refuse «платное» (also with the flag).
-        best = max_known_price(store_id, price)
-        price = best if best is not None else price
-    path = journal or journal_path()
-    fields = {
-        "bundle_id": str((offer or {}).get("bundleId") or ""),
-        "storefront": str((offer or {}).get("country") or country),
-        "mode": mode,
-        "journal_path": path,
-        "preflight": preflight,
-    }
-    # «удалённое не на аккаунте»: price unknown + region_probe flag → Макс's
-    # explicit license_guard path (pending; {} until his API is vendored).
-    from .delisted_attempt import guard_kwargs
-
-    region_extra = guard_kwargs(store_id, price)
-    fields.update(region_extra)
-    # Limit check, purchase and its journal line in one atomic step (Макс's
-    # acquire_and_record holds <journal>.lock across all three once it lands).
-    def purchase() -> None:
-        if notify is not None:
-            notify(REGION_NOTICE if region_extra else LICENSE_NOTICE)
+    bundle_id = ""
+    if offer and price is not None:
+        if str(offer.get("storeId") or "") != store_id or str(offer.get("country") or "").lower() != country:
+            raise LicenseDenied("Карточка приложения не совпадает с номером или магазином аккаунта.")
         try:
-            tools.purchase_license(store_id, grant=_mint(store_id))
-        except Exception as exc:
-            if purchase_outcome(exc) == "refused":
-                raise PurchaseRefused(str(exc)) from exc
-            raise  # timeout / network / unknown → purchase_uncertain
+            candidate = offer.get("bundleId")
+            bundle_id = validate_bundle_id(candidate if isinstance(candidate, str) else "")
+        except ValueError as exc:
+            raise LicenseDenied("Не удалось проверить идентификатор приложения.") from exc
+        if expected_bundle_id and expected_bundle_id != bundle_id:
+            raise LicenseDenied("Идентификатор приложения отличается от выбранного. Лицензию не берём.")
+
+    from .delisted_attempt import flag_for, paid_seen
+
+    if paid_seen(store_id):
+        raise LicenseDenied(f"{_NOT_OWNED}. Это платное приложение.")
+    if flag_for(store_id):
+        raise LicenseDenied("Приложение недоступно в магазине аккаунта. Лицензию не берём.")
+    path = journal or journal_path()
+
+    def purchase() -> None:
+        with session_lock():
+            try:
+                if _live_profile(tools, account) != (account, country):
+                    raise LicenseDenied("Изменился магазин аккаунта. Подтвердите действие заново.")
+                if notify is not None:
+                    notify(LICENSE_NOTICE)
+                response = tools.purchase_license(
+                    store_id, grant=_mint(store_id, account=account, country=country, bundle_id=bundle_id)
+                )
+            except Exception as exc:
+                if isinstance(exc, PurchaseRefused):
+                    raise
+                report = getattr(tools, "last_purchase_diagnostic", None) or {}
+                attempts = report.get("attempts") if str(report.get("appId")) == store_id else None
+                outcome = attempts[0].get("outcome") if attempts and len(attempts) == 1 else ""
+                if isinstance(exc, LicenseDenied) or outcome in {
+                    "refused", "authentication_required", "subscription_required"
+                } or (not attempts and purchase_outcome(exc) == "refused"):
+                    raise PurchaseRefused(str(exc)) from exc
+                raise
+            if not isinstance(response, dict) or response.get("success") is not True:
+                raise AppRestoreError("purchase response unconfirmed")
+            if response.get("alreadyOwned") is True:
+                raise _AlreadyOwned()
 
     try:
-        verdict, entry = acquire_and_record(store_id, price, purchase, **fields)
+        verdict, entry = acquire_and_record(
+            store_id, price, purchase, bundle_id=bundle_id, storefront=country,
+            mode=mode, journal_path=path, preflight=preflight,
+        )
+    except _AlreadyOwned:
+        return attempt()
     except PurchaseRefused as refused:
         raise refused.__cause__ or refused  # the original error, unjournaled
     except PreflightBlocked:

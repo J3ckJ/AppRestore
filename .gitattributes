@@ -13,7 +13,8 @@
 *.txt text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
-*.patch text eol=lf
+# Unified diffs prefix blank lines and Go tabs with a space. Validate on application.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 LICENSE text eol=lf
 
 *.zip binary

@@ -38,6 +38,12 @@ class StoreTools:
     def ipatool_authenticated(self) -> bool:
         return True
 
+    def ipatool_auth_info(self):
+        return {"email": "test@example.invalid", "countryCode": self.country}
+
+    def license_preflight(self):
+        return None
+
     def account_country(self) -> str:
         return self.country
 
@@ -63,7 +69,7 @@ class StoreTools:
     def device_app_state(self, _udid: str, _bundle_id: str) -> DeviceAppState:
         return DeviceAppState.INSTALLED
 
-    def device_app_snapshot(self, _udid: str, _bundle_id: str):
+    def device_app_snapshot(self, _udid: str, _bundle_id: str, *, build_number_only=False):
         return DeviceAppState.INSTALLED, "1.0"
 
 
@@ -95,7 +101,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _session(env, *, owned: bool = False):
-    tools = StoreTools(make_ipa(env.tmp / "good.ipa"), owned=owned)
+    tools = StoreTools(make_ipa(env.tmp / "good.ipa", store_id=STORE), owned=owned)
     core = AppRestoreService(tools=tools, library=env.tmp / "lib", cache=env.tmp / "cache")  # type: ignore[arg-type]
 
     def download_to_library(app, *, acquire_license: bool = False):
@@ -111,12 +117,12 @@ def _session(env, *, owned: bool = False):
     return fake, tools
 
 
-def test_install_store_keeps_auto_acquire_on() -> None:
-    calls: list[tuple] = []
-    fake = SimpleNamespace(_start_install=lambda store_id, acquire: calls.append((store_id, acquire)))
+def test_install_store_requires_opt_in() -> None:
+    calls = []
+    fake = SimpleNamespace(_start_install=lambda store_id, **kwargs: calls.append((store_id, kwargs)))
     QuickSession.installStore(fake, STORE)
-    QuickSession.acquireStore(fake, STORE)
-    assert calls == [(STORE, True), (STORE, True)]
+    QuickSession.installStore(fake, STORE, acquire=True, expected_account="a@example.invalid", expected_udid="x")
+    assert not calls[0][1]["acquire"] and calls[1][1]["acquire"]
 
 
 def test_owned_app_installs_without_purchase(env) -> None:
@@ -154,19 +160,15 @@ def test_install_over_limit_never_purchases(env) -> None:
     assert tools.purchases == []
 
 
-def test_save_copy_goes_through_the_same_gate(env) -> None:
+def test_save_copy_is_always_read_only(env) -> None:
     app = InstalledApp(bundle_id="com.example.alpha", name="Alpha", version="1.0", store_id=STORE)
     fake, tools = _session(env)
-    QuickSession._download_copy_gated(fake, app)
-    assert tools.purchases == [STORE]
-    assert any(LICENSE_NOTICE in note for note in fake.notes)
-    assert env.journal.is_file()
-
-    env.price["value"] = 0.99
-    fake, tools = _session(env)
-    with pytest.raises(LicenseDenied):
+    with pytest.raises(RuntimeError, match="license is required"):
         QuickSession._download_copy_gated(fake, app)
-    assert tools.purchases == []
+    assert not tools.purchases and not env.journal.exists()
+    fake, tools = _session(env, owned=True)
+    assert QuickSession._download_copy_gated(fake, app)
+    assert not tools.purchases and not env.journal.exists()
 
 
 def test_shelf_probe_thread_uses_read_only_probe(env, monkeypatch: pytest.MonkeyPatch) -> None:

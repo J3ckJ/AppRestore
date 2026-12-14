@@ -13,7 +13,6 @@ from apprestore_core.models import (
     OffloadedApp,
 )
 from apprestore_core.service import AppRestoreError, AppRestoreService
-from apprestore_core.tools import AppRestoreTools, ToolUnavailable
 
 from apprestore_gui import demo
 from apprestore_gui.auth_pty import KeychainRunner
@@ -22,6 +21,7 @@ from apprestore_gui.auth_pty import KeychainRunner
 class GuiService:
     def __init__(self, *, demo_mode: bool = False) -> None:
         self.demo_mode = demo_mode
+        self.skipped_ipa_count = 0
         self.device_error = ""
         self._keychain_passphrase = ""
         self._service: AppRestoreService | None = None
@@ -183,7 +183,10 @@ class GuiService:
 
         if self.demo_mode:
             return
-        self.core.sign_out()
+        try:
+            self.core.sign_out()
+        finally:
+            self.clear_keychain_passphrase()
 
     def note_account(self, email: str) -> None:
         """A login/switch opened ``email``: drop another account's cached data."""
@@ -236,11 +239,12 @@ class GuiService:
     def scan_local(self) -> list[Any]:
         if self.demo_mode:
             return demo.DEMO_LIBRARY
-        entries, _errors = self.core.scan_local(refresh=True)
+        entries, errors = self.core.scan_local(refresh=True)
+        self.skipped_ipa_count = len(errors)
         return entries
 
-    def install_ipa(self, udid: str, path: Path) -> str:
+    def install_ipa(self, udid: str, path: Path, *, expected_bundle_id: str = "") -> str:
         if self.demo_mode:
             return f"demo install {path.name}"
-        meta = self.core.install(udid, path)
+        meta = self.core.install(udid, path, expected_bundle_id=expected_bundle_id or None)
         return f"{meta.name} {meta.version}"

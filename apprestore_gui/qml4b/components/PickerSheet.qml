@@ -116,7 +116,7 @@ Item {
                 lineHeightMode: Text.FixedHeight
                 lineHeight: 13 * 1.5
                 text: "<font color='" + Theme.ink + "'><b>Сгруженные</b></font> " + "iPhone докачает без Apple ID. "
-                      + "<font color='" + Theme.ink + "'><b>Удалённые</b></font> скачиваются через ваш Apple ID."
+                      + "Для загрузки из App Store нужен ваш Apple ID."
             }
         }
 
@@ -161,6 +161,8 @@ Item {
                     visible: !sbox.typed
                     token: "search"
                     color: Theme.ink3Text
+                    width: parent.width - x - 8
+                    elide: Text.ElideRight
                     text: "Название, разработчик или номер из App Store"
                 }
                 ClearSearchButton {
@@ -206,7 +208,7 @@ Item {
                 anchors.rightMargin: 14
                 anchors.verticalCenter: sbox.verticalCenter
                 token: "seg"; color: Theme.ink2
-                text: "Выбрать всё"
+                text: ui.footer.filtered ? "Выбрать видимые" : "Выбрать всё"
                 MouseArea { anchors.fill: parent; anchors.margins: -6; cursorShape: Qt.PointingHandCursor; onClicked: ui.selectAll() }
             }
             T {
@@ -273,7 +275,8 @@ Item {
                     lineHeight: 15 * 1.6
                     text: (ui.searchNote ? ui.searchNote + "<br>" : "")
                           + "<font color='" + Theme.ink + "'><b>Нет того, что искали?</b></font> "
-                          + "Откроем всю историю покупок этого Apple ID."
+                          + "Можно проверить историю покупок. Поиск в App Store отправит запрос Apple."
+                          + (ui.settings.archive ? " Если совпадений нет, ищем также в Internet Archive." : "")
                 }
                 Rectangle {
                     width: storeLabel.implicitWidth + 36
@@ -285,20 +288,12 @@ Item {
                     T { id: storeLabel; anchors.centerIn: parent; token: "link"; font.weight: 600; text: "Восстановить из истории" }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: ui.openHistory() }
                 }
-                // App Store / purchases results: «Поставить» goes the usual way (space, consent, gate)
-                Repeater {
-                    model: ui.storeFound
-                    Row {
-                        spacing: 12
-                        AppIcon { width: Theme.rowIcon; height: Theme.rowIcon; storeId: modelData.storeId; anchors.verticalCenter: parent.verticalCenter }
-                        T { token: "row"; text: modelData.name; anchors.verticalCenter: parent.verticalCenter }
-                        T { token: "rowNote"; color: Theme.ink2; text: modelData.sourceText; anchors.verticalCenter: parent.verticalCenter }
-                        T {
-                            token: "groupAction"; color: Theme.ink; font.underline: true; text: "Поставить"
-                            anchors.verticalCenter: parent.verticalCenter
-                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: ui.installFound(modelData.storeId, modelData.name) }
-                        }
-                    }
+                Cta {
+                    objectName: "openFind"
+                    text: "Найти в App Store"
+                    compact: true
+                    secondary: true
+                    onClicked: ui.openFind(ui.query)
                 }
             }
         }
@@ -479,7 +474,7 @@ Item {
                     id: totals
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 5
-                    T { id: totalText; token: "total"; text: ui.footer.total }
+                    T { id: totalText; token: "total"; text: ui.footer.total + (ui.footer.hidden ? " · скрыто " + ui.footer.hidden : "") }
                     T { anchors.baseline: totalText.baseline; token: "total"; font.weight: 450; color: Theme.ink2; text: ui.footer.free }
                 }
                 Rectangle {

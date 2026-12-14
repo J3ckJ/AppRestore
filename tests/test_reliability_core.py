@@ -49,6 +49,8 @@ class DeviceTools:
         self,
         _udid: str,
         _bundle_id: str,
+        *,
+        build_number_only: bool = False,
     ) -> tuple[DeviceAppState, str | None]:
         state = self.device_app_state(_udid, _bundle_id)
         if len(self.versions) > 1:
@@ -224,7 +226,7 @@ class ReliabilityCoreTests(unittest.TestCase):
         tools.device_request_redownload.return_value = (
             RedownloadRequestState.INDETERMINATE
         )
-        tools.device_app_state.return_value = DeviceAppState.ABSENT
+        tools.device_app_state.side_effect = [DeviceAppState.OFFLOADED, DeviceAppState.ABSENT]
         service = self.service(tools)
         service.REDOWNLOAD_START_TIMEOUT = 0
         app = OffloadedApp("com.example.app", "App", "1.0")
@@ -238,6 +240,7 @@ class ReliabilityCoreTests(unittest.TestCase):
         tools = mock.Mock()
         tools.device_request_redownload.return_value = RedownloadRequestState.COMPLETED
         tools.device_app_state.side_effect = [
+            DeviceAppState.OFFLOADED,
             DeviceAppState.DOWNLOADING,
             DeviceAppState.INSTALLED,
         ]
@@ -264,6 +267,7 @@ class ReliabilityCoreTests(unittest.TestCase):
             RedownloadRequestState.INDETERMINATE
         )
         tools.device_app_state.side_effect = [
+            DeviceAppState.OFFLOADED,
             DeviceAppState.DOWNLOADING,
             DeviceAppState.OFFLOADED,
         ]
@@ -384,7 +388,9 @@ class ReliabilityCoreTests(unittest.TestCase):
         self.remember.reset_mock()
         service.tools.ipatool_authenticated.return_value = True
         service.resolve_store_id = mock.Mock(return_value=None)  # type: ignore[method-assign]
-        service.download = mock.Mock(return_value=Path("App.ipa"))  # type: ignore[method-assign]
+        service._download_record = mock.Mock(return_value=SimpleNamespace(
+            path=Path("App.ipa"), store_id=None, verified=SimpleNamespace(metadata=metadata, sha256="a"*64),
+        ))  # type: ignore[method-assign]
         remote = OffloadedApp("com.example.app", "App", "1.0")
         status = service.restore_offloaded(
             "UDID",

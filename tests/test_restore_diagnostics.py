@@ -23,7 +23,7 @@ class Tools:
 
     def ipatool_auth_info(self):
         self.infos += 1
-        return {"email": "other@example.invalid" if self.infos == self.change_at else self.email}
+        return {"countryCode": self.country, "email": "other@example.invalid" if self.infos == self.change_at else self.email}
 
     def account_country(self):
         return self.country
@@ -52,13 +52,15 @@ class Tools:
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch):
     delisted_attempt.forget_all()
-    monkeypatch.setattr(license_gate, "lookup_offer", lambda *_: None)
+    monkeypatch.setattr(license_gate, "lookup_offer", lambda sid, countries: {
+        "country": "ru", "storeId": sid, "bundleId": "com.example.app", "price": 0,
+    })
     yield
     delisted_attempt.forget_all()
 
 
 def run(tmp_path, tools, **kwargs):
-    regions = SimpleNamespace(classify_detailed=lambda *_: {1117817509: RegionResult(RegionStatus.DELISTED)})
+    regions = SimpleNamespace(classify_detailed=lambda *_: {1117817509: RegionResult(RegionStatus.AVAILABLE)})
     return run_report(tools, [("1117817509", "")], tmp_path / "report.json", journal=tmp_path / "licenses.jsonl",
                       region_probe=regions, **kwargs)
 
@@ -81,7 +83,7 @@ def test_explicit_acquisition_uses_gate_and_records_before_after(tmp_path):
     assert len(row["probes"]) == 2 and row["outcome"] == "package_and_license_offered"
     assert row["purchase"]["attempts"][0]["outcome"] == "granted"
     entry = json.loads((tmp_path / "licenses.jsonl").read_text().splitlines()[0])
-    assert entry["price_source"] == "apple_fixed_0"
+    assert entry["price"] == 0 and "price_source" not in entry
     assert entry["status"] == "acquired"
     assert not report["readOnly"]
 
@@ -95,7 +97,7 @@ def test_actual_country_mismatch_stops_before_any_store_request(tmp_path):
 
 def test_account_change_before_purchase_stops_transaction(tmp_path):
     tools = Tools()
-    tools.change_at = 3  # initial auth info, initial probe, purchase notification
+    tools.change_at = 5  # initial auth info, probe, two gate checks, final notification
     report = run(tmp_path, tools, acquire_license=True)
     assert tools.purchases == 0 and tools.probes == 1
     assert report["state"] == "account_unavailable"
@@ -129,6 +131,7 @@ def test_explicit_apple_refusal_is_reported_without_retry(tmp_path):
 
 def test_known_paid_offer_cannot_use_delisted_exception(tmp_path):
     tools = Tools()
+    delisted_attempt.on_account(tools.email)
     delisted_attempt.record_prices({"1117817509": 9.99})
     run(tmp_path, tools, acquire_license=True)
     assert tools.purchases == 0

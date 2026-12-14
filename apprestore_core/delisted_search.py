@@ -48,6 +48,7 @@ from __future__ import annotations
 import difflib
 import enum
 import gzip
+import io
 import html
 import json
 import logging
@@ -519,12 +520,12 @@ Fetcher = Callable[[str, Mapping[str, str], float], bytes]
 
 
 def _default_fetcher(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
-    opener = urllib.request.build_opener()     # без HTTPCookieProcessor и auth
-    opener.addheaders = []
+    from .public_http import open_public, read_limited
+
     req = urllib.request.Request(url, headers=dict(headers), method="GET")
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            return resp.read()
+        with open_public(req, timeout=timeout, hosts=("web.archive.org",)) as resp:
+            return read_limited(resp)
     except urllib.error.HTTPError as exc:
         raise WaybackError(f"HTTP {exc.code}", exc.code) from None
     except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -534,9 +535,12 @@ def _default_fetcher(url: str, headers: Mapping[str, str], timeout: float) -> by
 def _decode(raw: bytes) -> str:
     if raw[:2] == b"\x1f\x8b":                 # Wayback id_ отдаёт исходный gzip
         try:
-            raw = gzip.decompress(raw)
-        except OSError:
-            pass
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise WaybackError("snapshot too large")
+        except (OSError, EOFError) as exc:
+            raise WaybackError("invalid snapshot") from exc
     return raw.decode("utf-8", "replace")
 
 

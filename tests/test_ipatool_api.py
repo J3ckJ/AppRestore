@@ -83,7 +83,7 @@ def ok(stdout: str) -> api.RunResult:
     return api.RunResult(0, stdout, "")
 
 
-def client(runner, via: str = "env") -> api.IpatoolClient:
+def client(runner, via: str = "stdin") -> api.IpatoolClient:
     return api.IpatoolClient("/x/ipatool", keychain_passphrase=PASS, runner=runner, passphrase_via=via, base_env={"PATH": "/usr/bin"})
 
 
@@ -347,30 +347,12 @@ def test_auto_help_probe_failure_means_no_secure_method():
     assert c.passphrase_uses_env() is False
 
 
-def test_explicit_flag_uses_keychain_passphrase_flag():
-    # Явный flag (bench): используется --keychain-passphrase, env/stdin не трогаем.
-    runner = FakeRunner(ok(LIST_VERSIONS_OK))
-    c = client(runner, via="flag")
-    assert c.passphrase_method() == "flag"
-    assert c.session_alive().state is api.SessionState.ALIVE
-    argv, env, stdin = runner.calls[0], runner.envs[0], runner.stdins[0]
-    assert argv[argv.index("--keychain-passphrase") + 1] == PASS
-    assert api.PASSPHRASE_ENV not in env
-    assert stdin is None
-    # flag-режим не зовёт --help probe
-    assert all(call[-1] != "--help" for call in runner.calls)
-
-
-def test_explicit_env_puts_passphrase_in_env():
-    # Явный env (bench): пароль в env ребёнка, не в argv, не в stdin.
-    runner = FakeRunner(ok(LIST_VERSIONS_OK))
-    c = client(runner, via="env")
-    assert c.passphrase_method() == "env"
-    assert c.session_alive().state is api.SessionState.ALIVE
-    argv, env, stdin = runner.calls[0], runner.envs[0], runner.stdins[0]
-    assert PASS not in argv and "--keychain-passphrase" not in argv
-    assert env[api.PASSPHRASE_ENV] == PASS
-    assert stdin is None
+@pytest.mark.parametrize("via", ["flag", "env"])
+def test_unsafe_passphrase_channels_are_rejected(via):
+    runner = FakeRunner()
+    with pytest.raises(ValueError):
+        client(runner, via=via)
+    assert runner.calls == []
 
 
 def test_stdin_mode_strips_inherited_env_passphrase():
@@ -390,7 +372,7 @@ def test_stdin_mode_strips_inherited_env_passphrase():
 
 def test_inherited_env_passphrase_is_replaced_not_leaked():
     runner = FakeRunner(ok(LIST_VERSIONS_OK))
-    c = api.IpatoolClient("/x/ipatool", keychain_passphrase="", runner=runner, passphrase_via="env",
+    c = api.IpatoolClient("/x/ipatool", keychain_passphrase="", runner=runner, passphrase_via="stdin",
                           base_env={api.PASSPHRASE_ENV: "parent-value"})
     c.session_alive()
     assert api.PASSPHRASE_ENV not in runner.envs[0]
@@ -647,7 +629,7 @@ def test_store_mismatch_refusal_not_written_to_journal(tmp_path):
 
 # ------------------------------------------------- capability preflight (smoke п.12)
 
-ALL_PROBE_PATCHED = err(api.ALL_FLAG_PROBE_MARKER)                      # REAL text of patched 0002
+ALL_PROBE_PATCHED = ok("Flags:\n      --all               return purchase history and visible locker entries\n")
 ALL_PROBE_OLD = api.RunResult(1, "", 'ERR error="unknown flag: --all" success=false\n')  # REAL (colours stripped)
 HELP_PATCHED = ok("Flags:\n      --keychain-passphrase string\n      --keychain-passphrase-stdin   read ...\n")
 HELP_OLD = ok("Flags:\n      --keychain-passphrase string   passphrase for unlocking keychain\n")
@@ -668,7 +650,7 @@ def test_capabilities_patched_build_detected_offline():
     assert caps.list_purchases_all and caps.passphrase_stdin and caps.patched_build
     assert c.can_acquire_license() is True and c.license_preflight() is None
     c.require_license_capable()  # does not raise
-    assert runner.calls[0][1:] == list(api.ALL_FLAG_PROBE_ARGS)
+    assert runner.calls[0][1:] == ["list-purchases", "--help"]
     assert runner.calls[1][1:] == ["--help"]
     for argv, env, stdin in zip(runner.calls, runner.envs, runner.stdins):
         assert PASS not in " ".join(argv) and PASS not in env.values() and stdin is None

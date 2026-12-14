@@ -1,16 +1,15 @@
-"""Settings > "Проверить обновления": dialog, download thread, swap launch."""
+"""Check GitHub releases, save a verified ZIP, leave installation to the user."""
 
 from __future__ import annotations
 
-import shutil
-import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
-from PySide6.QtCore import QObject, QThread, QUrl, Signal
+from PySide6.QtCore import QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -23,38 +22,17 @@ from PySide6.QtWidgets import (
 )
 
 from apprestore_core.frozen import is_frozen
-from apprestore_gui.errors import explain_update_error
 from apprestore_gui import updater
+from apprestore_gui.errors import explain_update_error
+
+_DOWNLOADING = threading.Lock()
 
 
-class _DownloadWorker(QObject):
-    progress = Signal(int, int)
-    finished = Signal(object)
-    failed = Signal(str)
-
-    def __init__(self, info: updater.UpdateInfo, prepare: Callable[..., Any]) -> None:
-        super().__init__()
-        self._info = info
-        self._prepare = prepare
-
-    def run(self) -> None:
-        try:
-            staged = self._prepare(self._info, lambda done, total: self.progress.emit(done, total))
-        except Exception as exc:  # noqa: BLE001 - shown in the dialog
-            self.failed.emit(str(exc))
-            return
-        self.finished.emit(staged)
-
-
-def prepare_update(info: updater.UpdateInfo, progress: updater.Progress | None = None) -> updater.StagedUpdate:
-    """Download + verify + unpack next to the app. Nothing is replaced yet."""
-
-    workdir = Path(tempfile.mkdtemp(prefix="AppRestore-download-"))
-    try:
-        archive = updater.download_update(info, workdir, progress=progress)
-        return updater.stage_update(archive, info)
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+def prepare_update(info: updater.UpdateInfo, progress: updater.Progress | None = None) -> Path:
+    folder = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+    if not folder or not Path(folder).is_absolute():
+        raise updater.UpdateError("папка загрузок недоступна")
+    return updater.download_update(info, Path(folder), progress=progress)
 
 
 def _mb(value: int) -> str:
@@ -62,26 +40,30 @@ def _mb(value: int) -> str:
 
 
 class UpdateDialog(QDialog):
+    _progress = Signal(int, int)
+    _ready = Signal(object)
+    _failed = Signal(str)
+
     def __init__(
         self,
         info: updater.UpdateInfo,
         parent: QWidget | None = None,
         *,
         frozen: bool | None = None,
-        prepare: Callable[..., Any] = prepare_update,
-        launch: Callable[[updater.StagedUpdate], Any] = updater.launch_swap,
+        prepare: Callable[..., Path] = prepare_update,
         confirm: Callable[[QWidget, str], bool] | None = None,
-        quit_app: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.info = info
         self._frozen = is_frozen() if frozen is None else frozen
         self._prepare = prepare
-        self._launch = launch
         self._confirm = confirm or _ask_yes_no
-        self._quit = quit_app or QApplication.quit
-        self._thread: QThread | None = None
-        self._worker: _DownloadWorker | None = None
+        self._progress.connect(self._on_progress)
+        self._ready.connect(self._on_ready)
+        self._failed.connect(self._on_failed)
+        self._busy = False
+        self._cancel = threading.Event()
+        self._saved: Path | None = None
         self.setWindowTitle("Обновление AppRestore")
         self.setMinimumSize(520, 420)
 
@@ -91,14 +73,17 @@ class UpdateDialog(QDialog):
         title = QLabel(f"Доступна версия {info.latest}")
         title.setStyleSheet("font-size:18px;font-weight:600;border:none;")
         layout.addWidget(title)
-        layout.addWidget(QLabel(f"Сейчас установлена {info.current}. Что нового:"))
+        layout.addWidget(QLabel(f"Сейчас установлена {info.current}. Что нового"))
 
         self.notes = QTextBrowser()
-        self.notes.setOpenExternalLinks(True)
-        self.notes.setMarkdown(info.notes or "Описание изменений не указано.")
+        self.notes.setOpenLinks(False)
+        self.notes.setOpenExternalLinks(False)
+        self.notes.setPlainText(info.notes or "Описание изменений не указано.")
         layout.addWidget(self.notes, 1)
 
         self.status = QLabel("")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.progress = QProgressBar()
@@ -110,10 +95,10 @@ class UpdateDialog(QDialog):
         self.page_button.clicked.connect(self._open_page)
         buttons.addWidget(self.page_button)
         buttons.addStretch(1)
-        self.later_button = QPushButton("Позже")
+        self.later_button = QPushButton("Закрыть")
         self.later_button.clicked.connect(self.reject)
         buttons.addWidget(self.later_button)
-        self.update_button = QPushButton("Обновить")
+        self.update_button = QPushButton("Скачать и проверить")
         self.update_button.setObjectName("primary")
         self.update_button.clicked.connect(self.start_update)
         buttons.addWidget(self.update_button)
@@ -122,111 +107,113 @@ class UpdateDialog(QDialog):
         if not info.installable:
             self.update_button.setEnabled(False)
             self.status.setText(
-                "Для вашей системы в этом релизе нет готовой программы с окном. "
-                "Её можно скачать вручную со страницы релиза."
+                "GitHub не подтвердил неизменяемый выпуск с проверяемым архивом для вашей системы. "
+                "Загрузка в программе отключена. Подробности на странице релиза."
             )
         elif not self._frozen:
             self.update_button.setEnabled(False)
-            self.status.setText(
-                "Программа запущена из исходников, обновите её через git или pip. "
-                "Обновление в один клик работает в собранной программе."
-            )
+            self.status.setText("Программа запущена из исходников. Выберите нужный тег в Git.")
         else:
-            size = f" ({_mb(info.asset_size)})" if info.asset_size else ""
             self.status.setText(
-                f"Будет скачан {info.asset_name}{size} и проверен по SHA-256. "
-                "Без вашего нажатия ничего не устанавливается."
+                f"{info.asset_name} ({_mb(info.asset_size)}). Архив сохранится в «Загрузках». "
+                "Проверка SHA-256 подтверждает совпадение с публикацией GitHub. "
+                "Установите обновление вручную в отдельную пустую папку."
             )
 
     def _open_page(self) -> None:
-        QDesktopServices.openUrl(QUrl(self.info.page_url))
+        QDesktopServices.openUrl(QUrl(updater.release_page(self.info.tag)))
 
     def start_update(self) -> None:
-        if not (self.info.installable and self._frozen):
+        if self._saved is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._saved.parent)))
             return
-        question = (
-            f"Скачать и установить версию {self.info.latest}?\n\n"
-            "Программа закроется и запустится заново. Если что-то пойдёт не так, "
-            "останется текущая версия."
-        )
-        if not self._confirm(self, question):
+        if self._busy or not (self.info.installable and self._frozen):
             return
+        if not self._confirm(self, f"Скачать и проверить версию {self.info.latest}? Текущая папка останется прежней."):
+            return
+        if not _DOWNLOADING.acquire(blocking=False):
+            self.status.setText("Уже идёт загрузка. Дождитесь её завершения.")
+            return
+        self._busy = True
+        self._cancel.clear()
         self.update_button.setEnabled(False)
-        self.later_button.setEnabled(False)
+        self.later_button.setText("Отменить")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.status.setText("Скачиваю обновление…")
 
-        thread = QThread(self)
-        worker = _DownloadWorker(self.info, self._prepare)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._on_progress)
-        worker.finished.connect(self._on_ready)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        self._thread, self._worker = thread, worker
-        thread.start()
+        last_signal = 0.0
+
+        def progress(done: int, total: int) -> None:
+            nonlocal last_signal
+            if self._cancel.is_set():
+                raise updater.UpdateError("загрузка отменена")
+            now = time.monotonic()
+            if now - last_signal >= 0.1 or done == total:
+                self._progress.emit(done, total)
+                last_signal = now
+
+        def work() -> None:
+            try:
+                try:
+                    path = self._prepare(self.info, progress)
+                except updater.UpdateError as exc:
+                    self._failed.emit(str(exc))
+                except Exception:
+                    self._failed.emit("загрузка прервалась")
+                else:
+                    self._ready.emit(path)
+            finally:
+                _DOWNLOADING.release()
+
+        try:
+            threading.Thread(target=work, name="apprestore-update-download", daemon=True).start()
+        except RuntimeError:
+            _DOWNLOADING.release()
+            self._on_failed("не удалось начать загрузку")
+
+    def reject(self) -> None:
+        if self._busy:
+            self._cancel.set()
+            self.later_button.setEnabled(False)
+            self.status.setText("Отменяю загрузку…")
+            return
+        super().reject()
 
     def _on_progress(self, done: int, total: int) -> None:
-        if total > 0:
+        if total > 0 and not self._cancel.is_set():
             self.progress.setRange(0, 1000)
             self.progress.setValue(min(1000, int(done * 1000 / total)))
             self.status.setText(f"Скачиваю обновление… {_mb(done)} из {_mb(total)}")
-        else:
-            self.status.setText(f"Скачиваю обновление… {_mb(done)}")
 
-    def _on_failed(self, message: str) -> None:
+    def _finish(self) -> None:
+        self._busy = False
         self.progress.setVisible(False)
+        self.later_button.setText("Закрыть")
         self.later_button.setEnabled(True)
         self.update_button.setEnabled(True)
+
+    def _on_failed(self, message: str) -> None:
+        self._finish()
+        if self._cancel.is_set():
+            self.status.setText("Загрузка отменена. Текущая версия не тронута.")
+            return
+        self.status.setText(explain_update_error(message) + " Текущая версия не тронута.")
+
+    def _on_ready(self, path: Path) -> None:
+        self._finish()
+        self._saved = path
+        self.update_button.setText("Открыть папку")
         self.status.setText(
-            explain_update_error(message) + " Текущая версия не тронута."
+            f"Размер и SHA-256 совпали. Файл сохранён в {path}\n"
+            "Дождитесь окончания текущих операций. Распакуйте архив в новую пустую папку. "
+            "Сохраните старую папку и свои IPA."
         )
-
-    def _on_ready(self, staged: updater.StagedUpdate) -> None:
-        self.progress.setRange(0, 1)
-        self.progress.setValue(1)
-        self.status.setText("Файл проверен. Перезапускаю программу…")
-        try:
-            self._launch(staged)
-        except Exception as exc:  # noqa: BLE001
-            shutil.rmtree(staged.staging_dir, ignore_errors=True)
-            self._on_failed(str(exc))
-            return
-        self._finish_worker()
-        self.accept()
-        self._quit()
-
-    def _finish_worker(self) -> None:
-        """Let the download thread exit before Qt tears the process down.
-
-        Quitting while this QThread is still running hides the window and
-        then blocks in the thread destructor, so the old exe stays locked
-        and the swap script cannot replace it.
-        """
-
-        thread = self._thread
-        if thread is None:
-            return
-        thread.quit()
-        if thread.wait(5000):
-            return
-        thread.terminate()
-        thread.wait(1000)
-
-    def wait_for_worker(self, timeout_ms: int = 10000) -> None:
-        if self._thread is not None:
-            self._thread.wait(timeout_ms)
 
 
 def _ask_yes_no(parent: QWidget, text: str) -> bool:
     answer = QMessageBox.question(
-        parent,
-        "Обновление AppRestore",
-        text,
+        parent, "Обновление AppRestore", text,
         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         QMessageBox.StandardButton.No,
     )

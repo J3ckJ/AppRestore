@@ -24,7 +24,7 @@ die() {
 }
 
 python_is_supported() {
-  "$1" -I -c 'import sys; raise SystemExit(not ((3, 10) <= sys.version_info[:2] < (3, 14)))' \
+  "$1" -I -c 'import sys; raise SystemExit(not ((3, 11) <= sys.version_info[:2] < (3, 14)))' \
     >/dev/null 2>&1
 }
 
@@ -46,7 +46,7 @@ find_python() {
 run_core() {
   local python
   python=$(find_python) || die \
-    "нужен Python 3.10–3.13. Запусти: $(basename "$0") setup"
+    "нужен Python 3.11–3.13. Запусти: $(basename "$0") setup"
   mkdir -p "$APPRESTORE_IPA_DIR" "$APPRESTORE_CACHE_DIR"
   chmod 700 "$APP_SUPPORT_DIR" "$APPRESTORE_IPA_DIR" \
     "$APPRESTORE_CACHE_DIR" 2>/dev/null || true
@@ -162,7 +162,7 @@ AppRestore
   $(basename "$0") restore     мастер восстановления
   $(basename "$0") doctor      проверить окружение
 
-Для остальных команд нужен Python 3.10–3.13.
+Для остальных команд нужен Python 3.11–3.13.
 EOF
     ;;
   *) run_core "$@" ;;

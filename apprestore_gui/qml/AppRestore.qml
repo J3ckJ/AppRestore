@@ -313,6 +313,7 @@ ApplicationWindow {
             }
             if (session.authPhase === "need_code" && win.seenPhase !== "need_code") {
                 win.loginOpen = false
+                win.keychainOpen = false
                 win.go(3)
             }
             win.seenPhase = session.authPhase
@@ -1889,7 +1890,7 @@ ApplicationWindow {
                 Text { text: "Apple ID"; color: win.ink; font.pixelSize: 40; font.weight: 700 }
                 Text {
                     width: parent.width
-                    text: "У каждого устройства свой Apple ID. Сессия хранится отдельно и открывается, когда устройство выбрано. Пароль Apple ID программа не сохраняет."
+                    text: session.loginNotice
                     color: win.muted
                     font.pixelSize: 15
                     wrapMode: Text.WordWrap
@@ -2050,6 +2051,7 @@ ApplicationWindow {
                         }
                         TextField {
                             id: codeField
+                            echoMode: TextInput.Password
                             visible: session.authPhase === "need_code"
                             width: parent.width
                             implicitHeight: 48
@@ -2222,6 +2224,11 @@ ApplicationWindow {
             }
         }
 
+        function clearAnswers() {
+            codeField.text = passField.text = passwordField.text = ""
+        }
+        onVisibleChanged: if (!visible) clearAnswers()
+
         function submit() {
             if (session.authPhase === "need_code")
                 session.submitCode(codeField.text)
@@ -2229,6 +2236,7 @@ ApplicationWindow {
                 session.unlock(passField.text)
             else
                 session.login(emailField.text || session.boundEmail, passwordField.text)
+            clearAnswers()
         }
     }
 
@@ -2516,7 +2524,7 @@ ApplicationWindow {
                 }
                 Text {
                     width: parent.width
-                    text: "Это не пароль Apple ID. ipatool спрашивает его у каждого своего запуска. Введите его один раз — дальше AppRestore подставит его сам."
+                    text: "Это не пароль Apple ID. При первом входе задайте надёжный пароль связки. После выхода или смены аккаунта используйте прежний пароль связки."
                     color: win.muted
                     font.pixelSize: 14
                     wrapMode: Text.WordWrap
@@ -2537,7 +2545,7 @@ ApplicationWindow {
                         border.color: keychainField.activeFocus ? win.accent : win.line
                         border.width: keychainField.activeFocus ? 2 : 1
                     }
-                    onAccepted: session.unlock(keychainField.text)
+                    onAccepted: { session.unlock(keychainField.text); keychainField.text = "" }
                 }
                 Text {
                     visible: session.authStatus !== "" && session.authPhase !== "checking"
@@ -2568,7 +2576,7 @@ ApplicationWindow {
                         implicitHeight: 40
                         enabled: session.authPhase !== "running"
                         text: session.authPhase === "running" ? "Открываем…" : "Открыть"
-                        onClicked: session.unlock(keychainField.text)
+                        onClicked: { session.unlock(keychainField.text); keychainField.text = "" }
                     }
                 }
             }
@@ -2576,11 +2584,14 @@ ApplicationWindow {
         onVisibleChanged: {
             if (visible)
                 keychainField.forceActiveFocus()
+            else
+                keychainField.text = ""
         }
     }
 
     Item {
         id: loginAsk
+        onVisibleChanged: if (!visible) loginPassword.text = ""
         visible: win.loginOpen
         anchors.fill: parent
         z: 51
@@ -2621,9 +2632,7 @@ ApplicationWindow {
                 }
                 Text {
                     width: parent.width
-                    text: win.loginFor
-                          ? ("Для этого " + win.deviceNoun + " нужен " + win.loginFor + ". Пароль программа не сохраняет.")
-                          : "Пароль программа не сохраняет."
+                    text: session.loginNotice
                     color: win.muted
                     font.pixelSize: 14
                     wrapMode: Text.WordWrap
@@ -2662,7 +2671,7 @@ ApplicationWindow {
                         border.color: loginPassword.activeFocus ? win.accent : win.line
                         border.width: loginPassword.activeFocus ? 2 : 1
                     }
-                    onAccepted: session.login(loginEmail.text, loginPassword.text)
+                    onAccepted: { session.login(loginEmail.text, loginPassword.text); loginPassword.text = "" }
                 }
                 Text {
                     visible: session.authStatus !== "" && session.authPhase !== "checking"
@@ -2701,7 +2710,7 @@ ApplicationWindow {
                         implicitHeight: 40
                         enabled: session.authPhase !== "running"
                         text: session.authPhase === "running" ? "Входим…" : "Войти"
-                        onClicked: session.login(loginEmail.text, loginPassword.text)
+                        onClicked: { session.login(loginEmail.text, loginPassword.text); loginPassword.text = "" }
                     }
                 }
             }

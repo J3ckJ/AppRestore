@@ -15,7 +15,7 @@ EMAIL = "a@example.com"
 @pytest.fixture
 def session(qapp, tmp_path, monkeypatch):
     service = SimpleNamespace(
-        core=SimpleNamespace(tools=SimpleNamespace()),
+        core=SimpleNamespace(tools=SimpleNamespace(ipatool_auth_info=lambda: {"email": EMAIL})),
         secret="keychain password",
     )
     service.keychain_passphrase = lambda: service.secret

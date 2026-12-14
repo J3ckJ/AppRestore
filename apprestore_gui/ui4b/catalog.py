@@ -2,7 +2,7 @@
 
 Three groups, in the order the 4b picker shows them:
 
-* ``removed``   — gone from the phone and from the App Store; comes back from
+* ``removed``   — absent from the phone, regardless of App Store availability; comes back from
   Apple's servers on the user's own Apple ID (license gate) or from a local IPA;
 * ``region``    — no public card in the account's country; Apple's licensed
   download endpoint may still serve it. This label never blocks a download;
@@ -40,7 +40,7 @@ GROUP_OFFLOADED = "offloaded"
 GROUP_NOPHONE = "nophone"
 GROUP_ORDER: tuple[str, ...] = (GROUP_REMOVED, GROUP_NOPHONE, GROUP_REGION, GROUP_OFFLOADED)
 GROUP_TITLES: dict[str, str] = {
-    GROUP_REMOVED: "Удалённые из App Store",
+    GROUP_REMOVED: "Нет на устройстве",
     GROUP_NOPHONE: "Нет на iPhone · не проверено",
     GROUP_REGION: region_group_title(),  # region_probe + Ника's overrides (store_labels)
     GROUP_OFFLOADED: "Сгруженные",
@@ -84,11 +84,16 @@ class RestoreItem:
     #: Public catalog label or an explicit reason the action is disabled.
     note: str = ""
     #: region_probe only: "delisted" / "not_in_region" (apprestore_core.delisted_attempt);
-    #: with an unknown price such an app may be attempted through the gate.
+    #: unavailable cards can only be downloaded under an existing license.
     store_status: str = ""
     #: app_names.display_names is still looking for the title (≤ ~3 s): the phone tile
     #: label stays empty (space kept, no skeleton); ``name`` is «Приложение» meanwhile
     name_pending: bool = False
+    # Set only on immutable queue copies after checking the live profile.
+    expected_account: str = ""
+    expected_country: str = ""
+    expected_udid: str = ""
+    license_allowed: bool = False
 
     @property
     def attemptable(self) -> bool:
@@ -149,7 +154,7 @@ def from_missing(
     store_id = str(app.store_id or "")
     ipa = str(app.local_ipa) if app.local_ipa else ""
     size = size_hint if size_hint and size_hint > 0 else _ipa_size(app.local_ipa)
-    key = app.bundle_id or f"store:{store_id}" or ipa
+    key = app.bundle_id or (f"store:{store_id}" if store_id else f"ipa:{ipa}")
     if region_blocked:
         where = caption(RegionStatus.NOT_IN_REGION)  # one source, no country name in the caption
         return RestoreItem(

@@ -45,7 +45,7 @@ def test_prime_store_ids_asks_once_per_country(tmp_path: Path, monkeypatch: pyte
             "results": [{
                 "trackId": 492224193,
                 "trackName": "Сбер",
-                "artworkUrl100": "https://example.invalid/sber.jpg",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/sber.jpg",
             }]
         }).encode()
 
@@ -75,7 +75,7 @@ def test_artwork_cache_uses_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 "trackName": "Spotify",
                 "bundleId": "com.spotify.client",
                 "trackId": 324684580,
-                "artworkUrl100": "https://example.invalid/art.jpg",
+                "artworkUrl100": "https://is1-ssl.mzstatic.com/art.jpg",
             }
         ]
     }
@@ -117,7 +117,7 @@ def test_rounded_icon_file_prefers_store_artwork(
                         "trackName": "WhatsApp",
                         "bundleId": "net.whatsapp.WhatsApp",
                         "trackId": 310633997,
-                        "artworkUrl100": "https://example.invalid/art.png",
+                        "artworkUrl100": "https://is1-ssl.mzstatic.com/art.png",
                     }
                 ]
             }
@@ -159,8 +159,8 @@ def test_rounded_icon_uses_a_direct_url_when_apple_has_no_artwork(
     path = cache.rounded_icon_file(
         store_id="9",
         site="example.test",
-        icon_url="https://example.invalid/old.png",
+        icon_url="https://is1-ssl.mzstatic.com/old.png",
     )
     assert path is not None and path.is_file()
-    assert "https://example.invalid/old.png" in calls
+    assert "https://is1-ssl.mzstatic.com/old.png" in calls
     assert all("example.test" not in url for url in calls)

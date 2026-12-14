@@ -30,20 +30,11 @@ universal wheel `requirements/wheels/hexdump-3.3-py3-none-any.whl`. Их SHA-256
 - Проект: <https://github.com/majd/ipatool>
 - Лицензия upstream: MIT.
 - Текст лицензии: <https://github.com/majd/ipatool/blob/3e84853e2e5d60540a5022b64895d496910144eb/LICENSE>
-- Сборка: v2.8.1, коммит `3e84853e2e5d60540a5022b64895d496910144eb`, плюс патчи AppRestore из `packaging/patches/`. Установщики берут архивы этой сборки и принимают их только при SHA-256 ниже.
+- Сборка: v2.8.1, коммит `3e84853e2e5d60540a5022b64895d496910144eb`, плюс патчи AppRestore из `packaging/patches/`. Архивы собираются вместе с AppRestore. SHA‑256 каждой платформы включается в установщик выпуска и в `SHA256SUMS.txt`. Маркер исправленной сборки — `2.8.1-apprestore.2`. Лицензия находится в `packaging/ipatool-LICENSE.txt` в репозитории.
 
-Windows:
+## cryptography 50.0.0
 
-```text
-0c5165292d7d17371e9401599c00f4bbc615e75cf9265ffa586266336c48beee
-```
-
-macOS:
-
-```text
-3506c9b524f4263f12cdbebfd05652390cab9f1ec6490ff31c7b2e8121fba7b8  macos-amd64
-cdfb5ee00fe26928783df2fcfc1480b604d4d261b08c0a6e04699da76dea9e92  macos-arm64
-```
+Для macOS Intel сборка использует исходный архив [cryptography](https://pypi.org/project/cryptography/50.0.0/) с проверкой SHA‑256 и статическую библиотеку [OpenSSL 3](https://www.openssl.org/). Лицензии cryptography — Apache 2.0 или BSD, OpenSSL 3 — Apache 2.0.
 
 ## Unicorn Engine 2.1.4
 

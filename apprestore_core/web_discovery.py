@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 
+from . import public_http
 from .catalog import (
     _BoundedTtlCache,
     _NETWORK_LIMIT,
@@ -100,7 +101,9 @@ def _http_text(url: str, *, timeout: float = 20) -> str | None:
         _TEXT_CACHE.put(url, None, ttl=_NEGATIVE_CACHE_TTL_SECONDS)
         return None
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with public_http.open_public(request, timeout=timeout, hosts=(
+            "search.brave.com", "html.duckduckgo.com", "lite.duckduckgo.com",
+        )) as response:
             media_type = _response_media_type(response)
             if media_type and media_type not in {
                 "application/xhtml+xml",

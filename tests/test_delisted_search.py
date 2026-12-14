@@ -446,8 +446,9 @@ def test_default_fetcher_has_no_cookie_or_auth_handlers(monkeypatch):
     seen = {}
 
     class Resp:
+        def geturl(self): return "https://web.archive.org/cdx/search/cdx?url=x"
         status = 200
-        def read(self): return b"[]"
+        def read(self, n=-1): return b"[]"
         def __enter__(self): return self
         def __exit__(self, *a): return False
 

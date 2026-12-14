@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -71,6 +72,11 @@ def write_report(path: Path, report: dict[str, object]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _keychain_ready(session) -> bool:
+    # Native macOS Keychain may already be accessible without a passphrase.
+    return session.service.keychain_ready() or (sys.platform == "darwin" and session.signedIn)
+
+
 class DownloadDiagnostics(QObject):
     def __init__(self, session, targets: list[tuple[str, str]], output: Path, *, expected_country: str = "", owned_control: bool = False) -> None:
         super().__init__()
@@ -97,7 +103,7 @@ class DownloadDiagnostics(QObject):
 
     def _consider(self) -> None:
         s = self.session
-        if self.started or time.monotonic() < getattr(self, "retry_at", 0) or not s.signedIn or not s.accountEmail or s.authPhase != "in" or not s.service.keychain_ready():
+        if self.started or time.monotonic() < getattr(self, "retry_at", 0) or not s.signedIn or not s.accountEmail or s.authPhase != "in" or not _keychain_ready(s):
             return
         with s._lock:
             busy = s._busy or s._files_busy
@@ -115,7 +121,7 @@ class DownloadDiagnostics(QObject):
         expected_country = getattr(self, "expected_country", "")
         if expected_country:
             with self.session._tool_lock:
-                if self.session.accountEmail != account or not self.session.service.keychain_ready():
+                if self.session.accountEmail != account or not _keychain_ready(self.session):
                     self.report["state"] = "account_changed_or_locked"
                     self._write()
                     return
@@ -147,7 +153,7 @@ class DownloadDiagnostics(QObject):
         for store_id, version_id in targets:
             s = self.session
             with s._tool_lock:
-                if not s.signedIn or s.accountEmail != account or s.authPhase != "in" or not s.service.keychain_ready():
+                if not s.signedIn or s.accountEmail != account or s.authPhase != "in" or not _keychain_ready(s):
                     self.report["state"] = "account_changed_or_locked"
                     self._write()
                     return

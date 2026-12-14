@@ -8,14 +8,24 @@ nor the Apple ID password is written here.
 
 from __future__ import annotations
 
-import os
 import shutil
 import tempfile
-import threading
 from pathlib import Path
 
-_FILES = ("account", "cookies", "kbsync-v1")
-_SESSION_LOCK = threading.RLock()
+from apprestore_core.account_state import (
+    active_email as active_email,
+    forget_legacy_copy,
+    forget_session as forget_session,
+    live_dir,
+    mark_active as _mark_active,
+    profile_id as _folder_name,
+    session_lock,
+    vault_path,
+    vault_root,
+)
+from apprestore_core.purchases_cache import _private_dir
+
+_FILES = ("account", "cookies-v2", "kbsync-v1")
 
 
 class SessionRecoveryError(OSError):
@@ -24,40 +34,6 @@ class SessionRecoveryError(OSError):
     def __init__(self, backup: Path) -> None:
         self.backup = backup
         super().__init__(f"Не удалось вернуть прежнюю сессию. Резервная копия: {backup}")
-
-
-def live_dir() -> Path:
-    return Path.home() / ".ipatool"
-
-
-def vault_root() -> Path:
-    return Path.home() / ".apprestore" / "keychains"
-
-
-def active_email(root: Path | None = None) -> str:
-    """Which Apple ID the live ipatool directory was last saved as."""
-
-    try:
-        text = ((root or vault_root()) / "active.txt").read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-    return text if "@" in text else ""
-
-
-def _mark_active(email: str, root: Path) -> None:
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root,
-                                         prefix=".active-", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(email.strip())
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(root / "active.txt")
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def next_account_step(current: str, wanted: str, *, saved: bool, kept: bool) -> str:
@@ -73,15 +49,6 @@ def next_account_step(current: str, wanted: str, *, saved: bool, kept: bool) -> 
     if kept or not wanted or not current or wanted.lower() == current.lower():
         return "stay"
     return "switch" if saved else "login"
-
-
-def _folder_name(email: str) -> str:
-    cleaned = email.strip().lower()
-    return "".join("_" if char in '<>:"/\\|?*' else char for char in cleaned)
-
-
-def vault_path(email: str, root: Path | None = None) -> Path:
-    return (root or vault_root()) / _folder_name(email)
 
 
 def has_session(email: str, root: Path | None = None) -> bool:
@@ -117,10 +84,11 @@ def save_session(email: str, *, live: Path | None = None, root: Path | None = No
         return False
     source = live or live_dir()
     dest = vault_path(email, root)
-    with _SESSION_LOCK:
+    with session_lock():
         if not (source / "account").is_file():
             return False
         _replace_session(source, dest, email, dest.parent, saved=True)
+        forget_legacy_copy(email, dest.parent)
         return True
 
 
@@ -130,45 +98,28 @@ def restore_session(email: str, *, live: Path | None = None, root: Path | None =
         return False
     source = vault_path(email, root)
     dest = live or live_dir()
-    with _SESSION_LOCK:
+    with session_lock():
         if not (source / "account").is_file():
             return False
         _replace_session(source, dest, email, source.parent, saved=False)
         return True
 
 
-def forget_session(email: str, root: Path | None = None) -> None:
-    if "@" not in email:
-        return
-    with _SESSION_LOCK:
-        _forget_session(email, root)
-
-
-def _forget_session(email: str, root: Path | None = None) -> None:
-    store = root or vault_root()
-    folder = vault_path(email, store)
-    if folder.is_dir():
-        shutil.rmtree(folder)
-    marker = store / "active.txt"
-    if active_email(store).lower() == email.strip().lower():
-        try:
-            marker.unlink()
-        except OSError:
-            pass
-
-
 def _replace_session(source: Path, dest: Path, email: str, root: Path, *, saved: bool) -> None:
     """Stage a complete directory before replacing it, retaining rollback data.
 
-    The caller holds _SESSION_LOCK and QuickSession excludes ipatool work while
+    The caller holds session_lock and QuickSession excludes ipatool work while
     switching. Directory renames stay on the same volume. Unrelated ipatool
-    files are preserved. This handles I/O failures; it is not a cross-process
-    lock or a guarantee against power loss between the directory renames.
+    files are preserved. This handles I/O errors, but power loss during a rename
+    may still require recovery of the previous directory.
     """
 
-    if source.is_symlink() or dest.is_symlink():
+    if source.is_symlink() or dest.is_symlink() or root.is_symlink():
         raise OSError("Нельзя использовать ссылку вместо каталога сессии")
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if saved:
+        _private_dir(dest.parent)
+    else:
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     transaction = Path(tempfile.mkdtemp(prefix=f".{dest.name}-session-", dir=dest.parent))
     staged = transaction / "new"
     backup = transaction / "previous"
@@ -180,6 +131,7 @@ def _replace_session(source: Path, dest: Path, email: str, root: Path, *, saved:
             staged.chmod(0o700)
         else:
             staged.mkdir(mode=0o700)
+        (staged / "cookies").unlink(missing_ok=True)  # never carry forward plaintext cookies
         _copy_session(source, staged)
         if saved:
             label = staged / "email.txt"

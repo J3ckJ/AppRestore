@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+from functools import lru_cache
 import os
 import platform
 import re
@@ -57,7 +58,7 @@ IPATOOL_SAP_ASSET_CACHE = "apple-assets-macos-27-26A434-arm64-v5"
 
 
 def ipatool_sap_assets_dir() -> Path:
-    """Кэш ассетов Apple, которые SAP-подписчик тянет со swcdn.apple.com."""
+    """Кэш ассетов Apple, которые SAP-подписчик тянет со updates.cdn-apple.com."""
     return user_cache_root() / "ipatool" / "sap" / IPATOOL_SAP_ASSET_CACHE
 
 
@@ -330,8 +331,74 @@ def imazing_catalog_candidates() -> list[Path]:
     ]
 
 
+# Keep this exact. A stock or older build can save Apple passwords and silently
+# reauthenticate on a background read. This is a compatibility check, not a signature.
+IPATOOL_BUILD = "2.8.1-apprestore.2"
+
+
+@lru_cache(maxsize=8)
+def _compatible_ipatool(path: Path, identity: tuple[int, ...]) -> bool:
+    from .command import child_env
+
+    try:
+        result = subprocess.run(
+            [str(path), "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=10, env=child_env(),
+            creationflags=hidden_console_creationflags(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == f"ipatool version {IPATOOL_BUILD}".encode()
+
+
+def _managed_ipatool(executable: str) -> str | None:
+    # Frozen bundles must be self-contained. macOS venv Python can be a
+    # symlink, so resolve its directory rather than following the Python link.
+    if getattr(sys, "frozen", False):
+        folders = [Path(sys.executable).resolve().parent]
+    else:
+        folders = [project_root() / "bin"]
+        venv = Path(sys.prefix)
+        # The macOS installer unpacks a standalone CPython distribution.
+        # Its prefix equals base_prefix despite the managed directory name.
+        mac_root = Path.home() / "Library/Application Support/AppRestore/venv"
+        if platform.system() == "Darwin" and venv == mac_root:
+            marker = venv / ".apprestore-managed"
+            try:
+                if (venv.is_symlink() or venv.parent.is_symlink() or marker.is_symlink()
+                        or not marker.is_file() or marker.stat().st_size > 64
+                        or marker.read_bytes() != b"AppRestore managed venv v1"):
+                    return None
+            except OSError:
+                return None
+            folders = [venv / "bin"]
+        elif sys.prefix != sys.base_prefix:
+            folders.append(venv / "bin")
+            if platform.system() == "Windows" and venv.name == ".venv":
+                folders.append(venv.parent / "bin")
+    for folder in folders:
+        path = folder / executable
+        try:
+            info = path.lstat()
+            parent_info = folder.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        if (not path.is_absolute() or not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT
+                or folder.is_symlink()
+                or getattr(parent_info, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT):
+            return None
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return str(path) if _compatible_ipatool(path, identity) else None
+    return None
+
+
 def resolve_tool(name: str) -> str | None:
     executable = f"{name}.exe" if platform.system() == "Windows" else name
+    if name == "ipatool":
+        return _managed_ipatool(executable)
     candidates = [
         project_root() / "bin" / executable,
         Path(sys.executable).resolve().parent / executable,

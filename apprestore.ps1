@@ -84,11 +84,11 @@ if (-not (Test-Path -LiteralPath $SourceEntryPoint -PathType Leaf)) {
 
 $SupportedPythonCheck = (
     "import sys; raise SystemExit(0 if " +
-    "(3, 10) <= sys.version_info < (3, 14) else 1)"
+    "(3, 11) <= sys.version_info < (3, 14) else 1)"
 )
 $PythonLauncher = Get-Command "py.exe" -ErrorAction SilentlyContinue
 if ($null -ne $PythonLauncher) {
-    foreach ($Selector in @("-3.13", "-3.12", "-3.11", "-3.10")) {
+    foreach ($Selector in @("-3.13", "-3.12", "-3.11")) {
         & $PythonLauncher.Source $Selector -c $SupportedPythonCheck *> $null
         if ($LASTEXITCODE -eq 0) {
             & $PythonLauncher.Source `
@@ -109,4 +109,4 @@ if ($null -ne $Python) {
     }
 }
 
-throw "Нужен Python версии 3.10–3.13. Установите Python и повторите запуск."
+throw "Нужен Python версии 3.11–3.13. Установите Python и повторите запуск."

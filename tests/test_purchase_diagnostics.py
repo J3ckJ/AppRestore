@@ -53,7 +53,7 @@ def test_tools_keep_safe_evidence_even_when_purchase_fails(monkeypatch):
     result = CommandResult(("ipatool",), 1, output, "")
     tools = AppRestoreTools(runner=SimpleNamespace(run=lambda *a, **k: result))
     with pytest.raises(ToolUnavailable):
-        tools.purchase_license("42", grant=_mint("42"))
+        tools.purchase_license("42", grant=_mint("42", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha"))
     assert tools.last_purchase_diagnostic["attempts"][0]["failureType"] == "2059"
 
 
@@ -66,8 +66,8 @@ def test_ambiguous_purchase_is_journaled_as_uncertain_without_retry(tmp_path):
     journal = tmp_path / "licenses.jsonl"
     assert purchase_outcome(tools.error) == "uncertain"
     with pytest.raises(ToolUnavailable):
-        run_with_free_license(STORE, download, tools=tools, journal=journal,
-                              lookup=lambda *_: {"price": 0})
+        run_with_free_license(STORE, download, tools=tools, acquire=True, journal=journal,
+                              lookup=lambda *_: {"price": 0, "storeId": STORE, "bundleId": "b", "country": "us"})
     rows = [json.loads(row) for row in journal.read_text().splitlines()]
     assert rows[0]["status"] == "purchase_uncertain"
     assert tools.purchases == [STORE]
@@ -84,3 +84,60 @@ def test_uncertain_purchase_is_not_presented_as_an_apple_refusal():
                  explain_store_operation_error(message, phase="license_request", country="RU")):
         assert "не подтвердила" in text
         assert "не выдала" not in text
+
+
+@pytest.mark.parametrize("evidence,final", [
+    ("", {"appId": 42, "alreadyOwned": False}),
+    (line("granted"), {"appId": 43, "alreadyOwned": False}),
+    (line("granted"), {"appId": 42, "alreadyOwned": True}),
+    (line("granted"), {"appId": 42}),
+    (line("granted"), {"appId": 42, "alreadyOwned": 0}),
+    (line("granted") + "\n" + line("granted"), {"appId": 42, "alreadyOwned": False}),
+    (line("uncertain"), {"appId": 42, "alreadyOwned": False}),
+    (line("already_owned", httpStatus=500), {"appId": 42, "alreadyOwned": True}),
+])
+def test_purchase_success_requires_consistent_evidence(monkeypatch, evidence, final):
+    from apprestore_core.purchase_grant import _mint
+
+    monkeypatch.setattr("apprestore_core.tools.resolve_tool", lambda _: "ipatool")
+    payload = evidence + "\n" + json.dumps({**final, "success": True})
+    result = CommandResult(("ipatool",), 0, payload, "")
+    tools = AppRestoreTools(runner=SimpleNamespace(run=lambda *a, **k: result))
+    grant = _mint("42", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha")
+    with pytest.raises(ToolUnavailable, match="unconfirmed"):
+        tools.purchase_license("42", grant=grant)
+
+
+def test_go_preflight_not_submitted_is_not_an_uncertain_transaction(monkeypatch):
+    from apprestore_core.license_gate import LicenseDenied
+    from apprestore_core.purchase_grant import _mint
+
+    monkeypatch.setattr("apprestore_core.tools.resolve_tool", lambda _: "ipatool")
+    payload = json.dumps({"success": False, "error": "purchase preflight failed", "notSubmitted": True})
+    result = CommandResult(("ipatool",), 1, payload, "")
+    tools = AppRestoreTools(runner=SimpleNamespace(run=lambda *a, **k: result))
+    grant = _mint("42", account="buyer@example.invalid", country="us", bundle_id="com.example.alpha")
+    with pytest.raises(LicenseDenied):
+        tools.purchase_license("42", grant=grant)
+
+
+def test_binding_capabilities_are_rechecked_after_replacement(tmp_path):
+    from apprestore_core.ipatool_api import IpatoolClient, RunResult
+
+    binary = tmp_path / "ipatool"
+    binary.write_bytes(b"version1")
+    flags = "--expected-account-sha256 --expected-country --expected-bundle-id"
+    checks = []
+
+    def runner(args, timeout, env, stdin):
+        assert stdin is None and args == [str(binary), "purchase", "--help"]
+        checks.append(args)
+        return RunResult(0, flags, "")
+
+    client = IpatoolClient(str(binary), runner=runner)
+    assert client.supports_purchase_binding() and client.supports_purchase_binding()
+    assert len(checks) == 1
+    binary.write_bytes(b"old")
+    flags = "--expected-account-sha256 --expected-country"
+    assert not client.supports_purchase_binding()
+    assert len(checks) == 2

@@ -192,7 +192,8 @@ def min_confidence(module: Any | None) -> float:
 class FindState:
     query: str = ""
     offline: bool = False
-    archive_enabled: bool = True
+    invalid_query: bool = False
+    archive_enabled: bool = False
     archive_available: bool = True
     component_missing: bool = False
     owned: set[str] | None = None
@@ -215,6 +216,7 @@ class FindState:
 
     def reset(self, query: str) -> None:
         self.query = query
+        self.invalid_query = False
         self.store, self.builtin, self.archive = [], [], []
         self.store_done = self.offers_done = False
         self.archive_state, self.archive_asked = "", False
@@ -318,7 +320,7 @@ class FindState:
                 line3=self._line3(hit), icon_url=hit.icon_url,
             ))
         titles = {GROUP_STORE: STORE_TITLE, GROUP_PURCHASES: PURCHASES_TITLE,
-                  GROUP_DELISTED: caption(RegionStatus.DELISTED)}
+                  GROUP_DELISTED: "Другие совпадения"}
         out: list[dict[str, object]] = []
         for group in (GROUP_STORE, GROUP_PURCHASES, GROUP_DELISTED):
             rows = groups[group]
@@ -341,8 +343,11 @@ class FindState:
             "searching": searching,
             "checking": not self.offers_done and not searching and not self.offline,
             "spinner": SEARCHING_ARCHIVE if busy else "",
-            "empty": EMPTY_TEXT if empty else "",
-            "emptyLink": ARCHIVE_LINK if empty and not self.archive_enabled else "",
+            "empty": ("Введите название, номер или ссылку на приложение на apps.apple.com."
+                      if self.invalid_query else EMPTY_TEXT if empty else ""),
+            "emptyLink": ARCHIVE_LINK if (empty and not self.invalid_query and self.words
+                                         and not self.archive_enabled and self.archive_available
+                                         and not self.offline) else "",
             # the archive failing is not «offline»: a quiet note under the
             # «Удалено из App Store» block only (the last group, so the list footer)
             "archiveNote": ARCHIVE_DOWN if self.archive_state == "down" and not self.offline else "",

@@ -9,7 +9,7 @@ Apple ID are counted once:
 * «цена 0» — price 0 in iTunes lookup in the account's country (user texts never say «бесплатно»).
 
 K = apps that are both. Paid apps that are not on the account never enter the
-run (AppRestore does not take paid ones). K = 0 → no sheet.
+run. If every selected item is paid, a message explains why no task starts.
 
 The remaining limit on the sheet comes from ``license_guard.read_counts`` —
 the journal the gate itself reads — and is read again every time the sheet is
@@ -22,7 +22,7 @@ retried later by itself.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from apprestore_core.license_guard import DEFAULT_DAILY_LIMIT, DEFAULT_TOTAL_LIMIT
@@ -30,12 +30,9 @@ from apprestore_core.license_guard import DEFAULT_DAILY_LIMIT, DEFAULT_TOTAL_LIM
 from .catalog import ACTION_STORE, RestoreItem
 from .formatting import join_names, plural
 
-#: Consent line when K holds region_probe-flagged apps with an unknown price (§1.14).
-ATTEMPT_NOTE = "Если приложение окажется платным, Apple откажет в выдаче. Отказ лимит не тратит"
-
 ABOUT = (
-    "Это то же, что нажать «Получить» в App Store: деньги не списываются, приложения останутся "
-    "в ваших покупках. Лицензию берём для каждого приложения отдельно."
+    "Новые приложения останутся в истории покупок. Получим только те, "
+    "для которых Apple подтвердит нулевую цену в магазине вашего аккаунта."
 )
 
 CONTINUE = "continue"
@@ -58,18 +55,16 @@ class LicensePlan:
         return len(self.need)
 
     def items_for(self, choice: str) -> list[RestoreItem]:
+        read_only = [replace(i, license_allowed=False) for i in self.rest]
         if choice == CONTINUE:
-            return list(self.rest) + list(self.need)
+            return read_only + [replace(i, license_allowed=True) for i in self.need]
         if choice == OWNED_ONLY:
-            return list(self.rest)
+            return read_only
         return []
 
 
 def _price(value: object) -> float | None:
-    try:
-        return float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    return value if type(value) in (float, int) and value >= 0 else None
 
 
 def plan_licenses(
@@ -91,9 +86,7 @@ def plan_licenses(
             rest.append(item)
             continue
         price = _price(prices.get(item.store_id))
-        if price is None and item.attemptable:  # delisted_attempt.may_offer (§1.14)
-            need.append(item)  # region_probe: DELISTED / NOT_IN_REGION — attempted, counts in K
-        elif price is None:
+        if price is None or item.store_status in ("not_in_region", "delisted"):
             rest.append(item)
         elif price == 0:
             need.append(item)
@@ -115,6 +108,7 @@ def consent_view(
     *,
     daily_limit: int = DEFAULT_DAILY_LIMIT,
     total_limit: int = DEFAULT_TOTAL_LIMIT,
+    account: str = "",
 ) -> dict[str, object]:
     """Texts of the consent sheet. ``counts`` = ``license_guard.read_counts()``."""
 
@@ -122,8 +116,17 @@ def consent_view(
     left_today = max(0, daily_limit - used_today)
     left_total = max(0, total_limit - used_total)
     k = plan.k
+    if not k and plan.paid and not plan.rest:
+        return {
+            "open": True, "title": "Установка не началась", "cancel": "Закрыть",
+            "lead": "В магазине выбраны платные приложения. AppRestore не покупает их.",
+            "about": "Если вы уже покупали их, проверьте Apple ID и обновите историю покупок.",
+            "names": "\n".join(f"{i.name} · ID {i.store_id}" for i in plan.paid),
+            "infoOnly": True, "k": 0, "canAcquire": False, "ownedEnabled": False,
+        }
     fits = min(left_today, left_total)
-    flagged = any(i.store_status for i in plan.need)
+    user, _, domain = account.partition("@")
+    masked = (user[:1] + "•••@" + domain) if user and domain else ""
     # Ника 02 §5.2: K inside the sentence (genitive plural), never «бесплатную» (Лена)
     lead = f"Для {k} {plural(k, 'приложения', 'приложений', 'приложений')} программа возьмёт лицензию на ваш Apple ID."
     base_fine = "Уже купленные и сгруженные в лимит не входят."
@@ -136,10 +139,6 @@ def consent_view(
         warn = fine
     else:
         fine = base_fine
-    attempt = ""
-    if flagged:
-        # LEGAL §1.14: unknown price, region_probe flag — say what Apple may do
-        attempt = ATTEMPT_NOTE
     paid = ""
     if plan.paid:
         paid = f"Платные не возвращаем: {join_names([i.label for i in plan.paid])}."
@@ -150,7 +149,10 @@ def consent_view(
         "fine": fine,
         "k": k,
         "lead": lead,
-        "names": join_names([i.label for i in plan.need], limit=6),
+        "names": "\n".join(f"{i.name} · ID {i.store_id}" for i in plan.need),
+        "account": masked,
+        "country": plan.need[0].expected_country.upper() if plan.need else "",
+        "canAcquire": bool(masked and fits > 0),
         "limit": f"Осталось сегодня — {left_today} из {daily_limit} · Осталось всего — {left_total} из {total_limit}",
         "leftToday": left_today,
         "leftTotal": left_total,
@@ -158,8 +160,8 @@ def consent_view(
         "usedTotal": used_total,
         "warn": warn,
         "paid": paid,
-        "attempt": attempt,
-        "go": "Продолжить",
+        "attempt": "",
+        "go": "Получить и установить",
         "owned": "Только уже купленные",
         "ownedEnabled": bool(plan.rest),
         "cancel": "Отмена",

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from concurrent.futures import Future
 import hashlib
+import shutil
+from dataclasses import dataclass
 import os
 import re
 import stat
@@ -15,6 +17,17 @@ import uuid
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from .account_state import (
+    account_email,
+    active_email,
+    bindings_path,
+    forget_bindings,
+    forget_session,
+    live_dir,
+    mark_active,
+    session_lock,
+    vault_root,
+)
 from .catalog import (
     installed_bundle_ids,
     load_imazing_app_records,
@@ -25,7 +38,8 @@ from .catalog import (
     parse_offloaded_apps,
     search_app_catalogs,
 )
-from .ipa import IpaError, find_exact_ipa, read_ipa_metadata, scan_ipas, validate_bundle_id
+from .error_signal import is_license_missing
+from .ipa import verify_store_metadata, IpaError, find_exact_ipa, read_ipa_metadata, scan_ipas, validate_bundle_id
 from .ipa_index import IpaIndex, IpaIndexError, IpaIndexRecord
 from .known_apps import load_known_apps, parse_app_store_id, remember_known_app
 from .models import (
@@ -54,8 +68,36 @@ class AppRestoreError(RuntimeError):
     pass
 
 
+class DownloadLicenseMissing(AppRestoreError):
+    """Only the primary read-only Store ID request reported a missing license."""
+
+
 class DownloadIdentityMismatch(AppRestoreError):
     """Downloaded IPA provably belongs to a different application."""
+
+
+class DeviceInstallPending(AppRestoreError):
+    """The phone may already be installing this application."""
+
+
+@dataclass(frozen=True)
+class DownloadedIpa:
+    verified: VerifiedIpa
+    store_id: str | None
+
+    @property
+    def path(self) -> Path:
+        return self.verified.metadata.path
+
+
+def _workspace_directory(path: Path) -> None:
+    """Never chmod an existing user-selected root or follow a linked endpoint."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    observed = path.lstat()
+    if not stat.S_ISDIR(observed.st_mode) or getattr(observed, "st_file_attributes", 0) & 0x400:
+        raise AppRestoreError("AppRestore requires a regular directory, not a link")
+    if os.name == "posix" and (observed.st_uid != os.getuid() or observed.st_mode & 0o022):
+        raise AppRestoreError("Choose a directory owned by you and writable only by you")
 
 
 class AppRestoreService:
@@ -77,10 +119,10 @@ class AppRestoreService:
         self.tools = tools or AppRestoreTools(json_output=json_output)
         self.library = (library or ipa_library_dir()).expanduser()
         self.cache = (cache or cache_dir()).expanduser()
-        self.library.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._make_private(self.library, directory=True)
-        self._make_private(self.cache, directory=True)
+        _workspace_directory(self.library)
+        _workspace_directory(self.cache)
+        if isinstance(self.tools, AppRestoreTools):
+            self.tools.staging_cache = self.cache
         try:
             self._ipa_index: IpaIndex | None = IpaIndex(
                 self.cache / "ipa-index.sqlite3"
@@ -186,6 +228,22 @@ class AppRestoreService:
                 self._local_scan_cache = (entries, errors)
             return self._local_scan_cache
 
+    def _automatic_copies(self) -> list[IpaMetadata]:
+        # Downloads and ambiguous copies stay visible in the manual file picker.
+        entries, _ = self.scan_local()
+        downloads = (Path.home() / "Downloads").resolve()
+        library = self.library.resolve()
+        groups: dict[str, list[IpaMetadata]] = {}
+        for entry in entries:
+            if not entry.path.is_relative_to(downloads):
+                groups.setdefault(entry.bundle_id, []).append(entry)
+        selected = []
+        for copies in groups.values():
+            preferred = [c for c in copies if c.path.is_relative_to(library)] or copies
+            if len(preferred) == 1:
+                selected.append(preferred[0])
+        return selected
+
     def invalidate_device_apps(self) -> None:
         """Do not reuse inventory across a refresh or device mutation."""
         with self._inventory_lock:
@@ -225,7 +283,7 @@ class AppRestoreService:
                 self._inventory_pending.pop(key, None)
 
     def offloaded(self, udid: str) -> list[OffloadedApp]:
-        local, _ = self.scan_local()
+        local = self._automatic_copies()
         catalog = load_imazing_catalog(imazing_catalog_candidates())
         payload = self._device_apps(udid)
         return parse_offloaded_apps(payload, local, catalog)
@@ -233,7 +291,7 @@ class AppRestoreService:
     def installed(self, udid: str) -> list[InstalledApp]:
         """Fully installed user apps, with a store id when the device has one."""
 
-        local, _ = self.scan_local()
+        local = self._automatic_copies()
         catalog = load_imazing_catalog(imazing_catalog_candidates())
         payload = self._device_apps(udid)
         return parse_installed_apps(payload, local, catalog)
@@ -245,7 +303,7 @@ class AppRestoreService:
         Sources: iMazing Apps.plist history, local IPA library, and known-apps.json.
         Currently installed apps (including offloaded placeholders) are excluded.
         """
-        local, _ = self.scan_local()
+        local = self._automatic_copies()
         records = load_imazing_app_records(imazing_catalog_candidates())
         payload = self._device_apps(udid)
         present = installed_bundle_ids(payload)
@@ -267,7 +325,7 @@ class AppRestoreService:
         merged = list(apps)
         local_by_bundle: dict[str, Path] = {}
         for local_ipa in local_ipas or []:
-            # scan_ipas is newest-first; keep its first exact match.
+            # Only unambiguous automatic copies reach this merge.
             local_by_bundle.setdefault(local_ipa.bundle_id, local_ipa.path)
         for known_app in load_known_apps():
             if str(known_app.get("status") or "confirmed").casefold() == "candidate":
@@ -346,18 +404,25 @@ class AppRestoreService:
             raise AppRestoreError(str(exc)) from exc
 
     def find_local(self, bundle_id: str) -> Path | None:
-        entries, _ = self.scan_local()
-        return find_exact_ipa(bundle_id, entries)
+        return find_exact_ipa(bundle_id, self._automatic_copies())
 
-    def authenticate(self, email: str) -> None:
-        normalized = email.strip()
-        if not normalized or "@" not in normalized:
+    @session_lock()
+    def authenticate(self, email: str | None) -> None:
+        normalized = email.strip() if email is not None else None
+        if normalized is not None and "@" not in normalized:
             raise AppRestoreError("a valid Apple ID email is required")
         self.tools.ipatool_login(normalized)
+        if normalized is None:
+            # ipatool read the email from its own masked terminal prompt.
+            normalized = account_email(self.tools.ipatool_auth_info())
+            if not normalized:
+                raise AppRestoreError("Не удалось подтвердить Apple ID после входа. Проверьте локальную связку.")
+        forget_session(normalized)  # A fresh login supersedes any old backup.
         self.note_account(normalized)
 
     # -- account lifecycle: the one place every front end goes through --------
 
+    @session_lock()
     def sign_out(self) -> None:
         """``ipatool auth revoke`` and delete local personal data of the account.
 
@@ -367,11 +432,32 @@ class AppRestoreService:
 
         from .purchases_cache import forget_purchases_cache
 
-        try:
+        active = active_email()
+        expected = getattr(self.tools, "expected_account", "")
+        if not isinstance(expected, str):
+            expected = ""
+        if expected and active and expected.casefold() != active.casefold():
+            raise AppRestoreError("Сессия изменилась. Сначала проверьте активный Apple ID.")
+        email = active or expected
+        unidentified = False
+        if not email and (bindings_path().exists() or vault_root().is_dir()):
+            # A missing active.txt must not leave a restorable copy behind.
+            # Never guess by picking the first backup in a multi-user vault.
+            try:
+                email = account_email(self.tools.ipatool_auth_info())
+            except (OSError, RuntimeError):
+                email = ""
+            unidentified = not email and (live_dir() / "account").is_file()
+        # All removals must be attempted, and any failure must reach the UI.
+        with ExitStack() as cleanup:
+            cleanup.callback(forget_purchases_cache)
+            cleanup.callback(forget_bindings, email)
+            cleanup.callback(forget_session, email)
             self.tools.ipatool_revoke()
-        finally:
-            forget_purchases_cache()
+        if unidentified:
+            raise AppRestoreError("Выход выполнен не полностью. Не удалось определить профиль для удаления копий.")
 
+    @session_lock()
     def note_account(self, email: str) -> None:
         """``email`` is now the open Apple ID (login or switch).
 
@@ -380,10 +466,9 @@ class AppRestoreService:
 
         from .purchases_cache import PurchasesCache
 
-        try:
-            PurchasesCache().claim(email)
-        except OSError:
-            pass
+        mark_active(email)
+        self.tools.expected_account = email.strip()
+        PurchasesCache().claim(email)
 
     def _build_download_attempts(
         self,
@@ -391,8 +476,8 @@ class AppRestoreService:
         store_id: str | None,
         *,
         lookup_store_id: bool = True,
-    ) -> list[tuple[str, str, bool]]:
-        """Return read-only (kind, value, False) attempts in priority order.
+    ) -> list[tuple[str, str]]:
+        """Return read-only (kind, value) attempts in priority order.
 
         A license is never an attempt here: ``acquire_license`` goes through
         ``apprestore_core.license_gate`` (price, limit, journal) instead.
@@ -409,102 +494,71 @@ class AppRestoreService:
                     "(removed from store or unavailable in this region)"
                 )
 
-        attempts: list[tuple[str, str, bool]] = []
+        attempts: list[tuple[str, str]] = []
         # Prefer numeric App Store ID: skips bundle lookup and works for many
         # delisted apps that are still in purchase history.
         if resolved:
-            attempts.append(("store", resolved, False))
-        attempts.append(("bundle", bundle_id, False))
+            attempts.append(("store", resolved))
+        attempts.append(("bundle", bundle_id))
         return attempts
 
     def _verified_download(
         self,
-        bundle_id: str,
+        bundle_id: str | None,
         *,
         store_id: str | None,
         temp_dir: Path,
-        lookup_store_id: bool = True,
-    ) -> tuple[Path, VerifiedIpa, str | None]:
-        expected = validate_bundle_id(bundle_id)
+        lookup_store_id: bool,
+        only_store: bool,
+    ) -> DownloadedIpa:
         if not self.tools.ipatool_authenticated():
             raise AppRestoreError("ipatool is not authenticated; run `apprestore auth`")
 
-        attempts = self._build_download_attempts(
-            expected,
-            store_id,
-            lookup_store_id=lookup_store_id,
-        )
-        errors: list[str] = []
-        identity_mismatches: set[tuple[str, str]] = set()
-
-        for attempt_number, (kind, value, purchase) in enumerate(attempts, 1):
-            label = (
-                f"{kind}={value}"
-                + (" with --purchase" if purchase else " without --purchase")
+        if only_store:
+            if not store_id:
+                raise AppRestoreError("Missing App Store ID")
+            attempts = [("store", store_id)]
+        else:
+            attempts = self._build_download_attempts(
+                validate_bundle_id(bundle_id or ""), store_id, lookup_store_id=lookup_store_id,
             )
+        errors: list[str] = []
+        for attempt_number, (kind, value) in enumerate(attempts, 1):
+            label = f"{kind}={value} without --purchase"
             print(f"  try {attempt_number}/{len(attempts)}: {label}")
-            if purchase and (kind, value) in identity_mismatches:
-                errors.append(
-                    f"{label}: skipped because the read-only download "
-                    "proved this identity resolves to another app"
-                )
-                continue
             attempt_dir = temp_dir / f"attempt-{attempt_number}-{uuid.uuid4().hex}"
             attempt_dir.mkdir(mode=0o700)
             output = attempt_dir / "download.ipa"
+            requested_store = value if kind == "store" else None
             try:
                 ok = self.tools.download_ipa(
-                    output,
-                    store_id=value if kind == "store" else None,
+                    output, store_id=requested_store,
                     bundle_id=value if kind == "bundle" else None,
                 )
             except (ToolUnavailable, ValueError) as exc:
+                if requested_store and isinstance(exc, ToolUnavailable) and is_license_missing(str(exc)):
+                    raise DownloadLicenseMissing(f"{label}: {exc}") from exc
                 errors.append(f"{label}: {exc}")
+                # Account, rate limit, network and ambiguous errors are terminal.
+                # A different identifier cannot resolve them.
+                if not any(hint in str(exc).casefold() for hint in ("app not found", "failed to find app")):
+                    break
                 continue
             if not ok:
                 errors.append(f"{label}: ipatool failed")
                 continue
-
-            candidates = (
-                [output]
-                if output.is_file() and not output.is_symlink()
-                else []
-            )
-            if len(candidates) != 1:
-                errors.append(f"{label}: IPA output missing or ambiguous")
-                continue
-            candidate = candidates[0]
+            # A successful tool exit with missing or conflicting data is terminal.
+            # Never turn it into a purchase or record an unverified association.
             try:
                 verified = self._verify_ipa(
-                    candidate,
-                    expected_bundle_id=expected,
+                    output, expected_bundle_id=bundle_id, expected_store_id=requested_store,
                 )
             except IpaError as exc:
-                errors.append(f"{label}: {exc}")
-                continue
-            except DownloadIdentityMismatch as exc:
-                identity_mismatches.add((kind, value))
-                errors.append(f"{label}: {exc}")
-                continue
-            except AppRestoreError as exc:
-                errors.append(
-                    f"{label}: {exc}"
-                )
-                continue
-            verified_store_id = value if kind == "store" else None
-            return candidate, verified, verified_store_id
+                raise DownloadIdentityMismatch("IPA data could not be verified") from exc
+            return DownloadedIpa(verified, requested_store)
 
         detail = "; ".join(errors) if errors else "ipatool did not produce an IPA"
-        print(f"  download failed: {detail}")
-        raise AppRestoreError(
-            f"could not download {expected} ({detail}). "
-            "Typical causes: a network failure reaching Apple (a TLS handshake "
-            "timeout means ipatool could not connect - check `apprestore doctor`), "
-            "app removed from the App Store, unavailable for this Apple ID "
-            "region, or no purchase/license. To explicitly acquire a license, "
-            "retry with --acquire-license. If you already have the IPA "
-            "(e.g. from iMazing), put it in the AppRestore library and retry."
-        )
+        raise AppRestoreError(f"could not download {bundle_id or store_id} ({detail})")
 
     @staticmethod
     def _safe_version(value: str) -> str:
@@ -591,6 +645,7 @@ class AppRestoreService:
         ipa: str | Path,
         *,
         expected_bundle_id: str | None = None,
+        expected_store_id: str | None = None,
     ) -> VerifiedIpa:
         path = Path(ipa).expanduser()
         before = self._regular_lstat(
@@ -610,6 +665,11 @@ class AppRestoreService:
                 raise DownloadIdentityMismatch(
                     f"refusing to install {metadata.bundle_id!r}; expected {expected!r}"
                 )
+        if expected_store_id:
+            try:
+                verify_store_metadata(path, expected_store_id, metadata.bundle_id)
+            except IpaError as exc:
+                raise DownloadIdentityMismatch("Store ID or bundle mismatch in IPA metadata") from exc
         confirmed = read_ipa_metadata(path)
         before_hash = self._regular_lstat(
             path,
@@ -708,13 +768,16 @@ class AppRestoreService:
             temporary,
             message="downloaded IPA changed before commit",
         )
+        # Apply restrictive permissions while the file is still inside the
+        # private temporary directory, before publishing it into the library.
+        if os.name == "posix":
+            os.chmod(temporary, 0o600, follow_symlinks=False)
         try:
             os.replace(temporary, target)
         except OSError as exc:
             raise AppRestoreError(
                 f"could not commit the verified IPA: {exc}"
             ) from exc
-        self._make_private(target)
         target_after_move = self._regular_lstat(
             target,
             message="committed IPA is not a regular file",
@@ -778,10 +841,11 @@ class AppRestoreService:
             raise IpaError(f"refusing non-regular IPA path: {source}")
 
         staging_root = self.cache / "staging"
-        staging_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._make_private(staging_root, directory=True)
+        _workspace_directory(staging_root)
+        if shutil.disk_usage(staging_root).free < before.st_size + 16 * 1024 * 1024:
+            raise AppRestoreError("Insufficient disk space for a private IPA copy")
         with tempfile.TemporaryDirectory(
-            prefix="install-",
+            prefix="install-staging-",
             dir=staging_root,
         ) as temporary_dir:
             directory = Path(temporary_dir)
@@ -907,6 +971,7 @@ class AppRestoreService:
         bundle_id: str,
         *,
         expected_version: str | None = None,
+        build_number_only: bool = False,
         require_change_from: tuple[DeviceAppState, str | None] | None = None,
         timeout: float | None = None,
     ) -> DeviceAppState:
@@ -917,11 +982,12 @@ class AppRestoreService:
         last = DeviceAppState.UNKNOWN
         last_version: str | None = None
         while True:
-            last, last_version = self.tools.device_app_snapshot(udid, bundle_id)
+            last, last_version = self.tools.device_app_snapshot(
+                udid, bundle_id, build_number_only=build_number_only,
+            )
             version_matches = (
                 expected_version is None
-                or last_version is None
-                or last_version == expected_version
+                or (last_version is not None and last_version == expected_version)
             )
             changed = True
             if require_change_from is not None:
@@ -970,7 +1036,7 @@ class AppRestoreService:
                 return
             now = time.monotonic()
             if completion_deadline is not None and now >= completion_deadline:
-                raise AppRestoreError(
+                raise DeviceInstallPending(
                     f"iPhone did not finish downloading {bundle_id} "
                     f"(last state: {last.value}); refusing a competing IPA install. "
                     "After confirming that iPhone is no longer downloading, retry "
@@ -980,7 +1046,7 @@ class AppRestoreService:
                 if completion_deadline is None:
                     completion_deadline = now + self.REDOWNLOAD_COMPLETE_TIMEOUT
             elif completion_deadline is None and now >= start_deadline:
-                raise AppRestoreError(
+                raise DeviceInstallPending(
                     "could not safely determine whether native redownload "
                     f"started (last state: {last.value}); refusing a competing "
                     "IPA install. After confirming that iPhone is not downloading, "
@@ -995,6 +1061,7 @@ class AppRestoreService:
         attempt: Callable[[], _T],
         *,
         acquire_license: bool,
+        expected_bundle_id: str = "",
     ) -> _T:
         """``attempt()`` read-only; with ``acquire_license`` via the license gate."""
 
@@ -1009,6 +1076,7 @@ class AppRestoreService:
             acquire=True,
             notify=lambda text: print(f"  {text}"),
             mode=self.license_mode,
+            expected_bundle_id=expected_bundle_id,
         )
 
     def _store_id_for_license(self, bundle_id: str) -> str:
@@ -1040,6 +1108,48 @@ class AppRestoreService:
         print(f"  found App Store ID {found}")
         return found
 
+    def _download_record(
+        self,
+        bundle_id: str | None,
+        store_id: str | None,
+        *,
+        lookup_store_id: bool = True,
+        acquire_license: bool = False,
+        only_store: bool = False,
+    ) -> DownloadedIpa:
+        expected = validate_bundle_id(bundle_id) if bundle_id is not None else None
+        resolved = parse_app_store_id(str(store_id)) if store_id is not None else None
+        if (store_id is not None or only_store) and not resolved:
+            raise AppRestoreError("store_id must be an 8-12 digit positive integer")
+        if acquire_license and not resolved:
+            resolved = self._store_id_for_license(expected or "")
+
+        def attempt() -> DownloadedIpa:
+            with tempfile.TemporaryDirectory(
+                prefix=".apprestore-download-", dir=self.library,
+            ) as temporary_dir:
+                result = self._verified_download(
+                    expected, store_id=resolved, temp_dir=Path(temporary_dir),
+                    lookup_store_id=lookup_store_id, only_store=only_store,
+                )
+                _, committed = self._commit_downloaded_ipa(
+                    result.path, result.verified,
+                    expected_bundle_id=expected or result.verified.metadata.bundle_id,
+                )
+                self._remember_app_best_effort(
+                    store_id=result.store_id, bundle_id=committed.metadata.bundle_id,
+                    name=committed.metadata.name, version=committed.metadata.version,
+                    provenance="verified-download", status="confirmed",
+                )
+                with self._scan_lock:
+                    self._local_scan_cache = None
+                return DownloadedIpa(committed, result.store_id)
+
+        return self._license_gated(
+            resolved, attempt, acquire_license=acquire_license,
+            expected_bundle_id=expected or "",
+        )
+
     def download(
         self,
         bundle_id: str,
@@ -1048,178 +1158,39 @@ class AppRestoreService:
         lookup_store_id: bool = True,
         acquire_license: bool = False,
     ) -> Path:
-        if acquire_license:
-            expected = validate_bundle_id(bundle_id)
-            resolved = parse_app_store_id(str(store_id)) if store_id is not None else None
-            if store_id is not None and not resolved:
-                raise AppRestoreError("store_id must be an 8-12 digit positive integer")
-            if not resolved:
-                resolved = self._store_id_for_license(expected)
-            return self._license_gated(
-                resolved,
-                lambda: self.download(
-                    expected,
-                    resolved,
-                    lookup_store_id=lookup_store_id and not resolved,
-                ),
-                acquire_license=True,
-            )
-        expected = validate_bundle_id(bundle_id)
-        if store_id is not None:
-            parsed_store_id = parse_app_store_id(str(store_id))
-            if not parsed_store_id:
-                raise AppRestoreError(
-                    "store_id must be an 8-12 digit positive integer"
-                )
-            store_id = parsed_store_id
-        with tempfile.TemporaryDirectory(
-            prefix=".apprestore-download-",
-            dir=self.library,
-        ) as temporary_dir:
-            temporary, downloaded, verified_store_id = self._verified_download(
-                expected,
-                store_id=store_id,
-                temp_dir=Path(temporary_dir),
-                lookup_store_id=lookup_store_id,
-            )
-
-            target, committed = self._commit_downloaded_ipa(
-                temporary,
-                downloaded,
-                expected_bundle_id=expected,
-            )
-            self._remember_app_best_effort(
-                store_id=verified_store_id,
-                bundle_id=committed.metadata.bundle_id,
-                name=committed.metadata.name,
-                version=committed.metadata.version,
-                provenance="verified-download",
-                status="confirmed",
-            )
-            with self._scan_lock:
-                self._local_scan_cache = None
-            return target
+        return self._download_record(
+            bundle_id, store_id, lookup_store_id=lookup_store_id, acquire_license=acquire_license,
+        ).path
 
     def download_by_store_id(
-        self,
-        store_id: str,
-        *,
-        acquire_license: bool = False,
+        self, store_id: str, *, acquire_license: bool = False, expected_bundle_id: str = "",
     ) -> Path:
-        """Download an IPA by App Store ID; bundle ID is read from the IPA."""
-        resolved = parse_app_store_id(str(store_id))
-        if not resolved:
-            raise AppRestoreError("store_id must be an 8-12 digit positive integer")
-        if acquire_license:
-            return self._license_gated(
-                resolved,
-                lambda: self.download_by_store_id(resolved),
-                acquire_license=True,
-            )
-        if not self.tools.ipatool_authenticated():
-            raise AppRestoreError("ipatool is not authenticated; run `apprestore auth`")
+        return self._download_record(
+            expected_bundle_id or None, store_id, only_store=True, acquire_license=acquire_license,
+        ).path
 
-        with tempfile.TemporaryDirectory(
-            prefix=".apprestore-download-",
-            dir=self.library,
-        ) as temporary_dir:
-            temp_root = Path(temporary_dir)
-            errors: list[str] = []
-            temporary: Path | None = None
-            downloaded: VerifiedIpa | None = None
-            purchase_modes = (False,)  # a license is the gate's job, never a retry here
-            for attempt_number, purchase in enumerate(purchase_modes, 1):
-                label = (
-                    f"store={resolved}"
-                    + (" with --purchase" if purchase else " without --purchase")
-                )
-                print(f"  try {attempt_number}/{len(purchase_modes)}: {label}")
-                attempt_dir = temp_root / f"attempt-{attempt_number}-{uuid.uuid4().hex}"
-                attempt_dir.mkdir(mode=0o700)
-                output = attempt_dir / "download.ipa"
-                try:
-                    ok = self.tools.download_ipa(
-                        output,
-                        store_id=resolved,
-                    )
-                except (ToolUnavailable, ValueError) as exc:
-                    errors.append(f"{label}: {exc}")
-                    continue
-                if not ok:
-                    errors.append(f"{label}: ipatool failed")
-                    continue
-                if not output.is_file() or output.is_symlink():
-                    errors.append(f"{label}: IPA output missing")
-                    continue
-                try:
-                    downloaded = self._verify_ipa(output)
-                except (IpaError, AppRestoreError) as exc:
-                    errors.append(f"{label}: {exc}")
-                    continue
-                temporary = output
-                break
-
-            if temporary is None or downloaded is None:
-                detail = "; ".join(errors) if errors else "ipatool did not produce an IPA"
-                print(f"  download failed: {detail}")
-                raise AppRestoreError(
-                    f"could not download App Store ID {resolved} ({detail}). "
-                    "Typical causes: a network failure reaching Apple (a TLS "
-                    "handshake timeout means ipatool could not connect - check "
-                    "`apprestore doctor`), app removed from the App Store, "
-                    "unavailable for this Apple ID region, or no "
-                    "purchase/license. To explicitly acquire a license, retry "
-                    "with --acquire-license."
-                )
-
-            expected = downloaded.metadata.bundle_id
-            target, committed = self._commit_downloaded_ipa(
-                temporary,
-                downloaded,
-                expected_bundle_id=expected,
-            )
-            self._remember_app_best_effort(
-                store_id=resolved,
-                bundle_id=committed.metadata.bundle_id,
-                name=committed.metadata.name,
-                version=committed.metadata.version,
-                provenance="verified-download",
-                status="confirmed",
-            )
-            with self._scan_lock:
-                self._local_scan_cache = None
-            return target
-
-    def restore_by_store_id(
-        self,
-        udid: str,
-        store_id: str,
-        *,
-        acquire_license: bool = False,
-    ) -> str:
-        print(
-            f"  downloading via App Store ID {store_id} "
-            "(bundle ID will be read from the IPA)…"
-        )
-        if acquire_license:
-            ipa = self.download_by_store_id(
-                store_id,
-                acquire_license=True,
-            )
-        else:
-            ipa = self.download_by_store_id(store_id)
-        print(f"  downloaded: {ipa}")
+    def _install_download(self, udid: str, result: DownloadedIpa) -> str:
+        print(f"  downloaded: {result.path}")
         print("  installing on iPhone…")
-        metadata = self.install(udid, ipa)
+        metadata = self.install(
+            udid, result.path, expected_bundle_id=result.verified.metadata.bundle_id,
+            expected_sha256=result.verified.sha256,
+        )
         self._remember_app_best_effort(
-            store_id=store_id,
-            bundle_id=metadata.bundle_id,
-            name=metadata.name,
-            version=metadata.version,
-            provenance="device-install",
-            status="restored",
+            store_id=result.store_id, bundle_id=metadata.bundle_id,
+            name=metadata.name, version=metadata.version,
+            provenance="device-install", status="restored",
         )
         return f"installed {metadata.name} {metadata.version}"
+
+    def restore_by_store_id(
+        self, udid: str, store_id: str, *, acquire_license: bool = False,
+        expected_bundle_id: str = "",
+    ) -> str:
+        result = self._download_record(
+            expected_bundle_id or None, store_id, only_store=True, acquire_license=acquire_license,
+        )
+        return self._install_download(udid, result)
 
     def install(
         self,
@@ -1227,6 +1198,7 @@ class AppRestoreService:
         ipa: str | Path,
         *,
         expected_bundle_id: str | None = None,
+        expected_sha256: str | None = None,
     ) -> IpaMetadata:
         self.invalidate_device_apps()
         source = Path(ipa).expanduser()
@@ -1234,10 +1206,16 @@ class AppRestoreService:
             source,
             expected_bundle_id=expected_bundle_id,
         ) as verified:
+            if expected_sha256 is not None and verified.sha256 != expected_sha256:
+                raise DownloadIdentityMismatch("IPA bytes changed between download and installation")
+            if verified.metadata.version == "?":
+                raise AppRestoreError("Невозможно подтвердить установку без версии в IPA.")
             pre_state, pre_version = self.tools.device_app_snapshot(
-                udid,
-                verified.metadata.bundle_id,
+                udid, verified.metadata.bundle_id,
+                build_number_only=verified.metadata.build_number_only,
             )
+            if pre_state in (DeviceAppState.DOWNLOADING, DeviceAppState.UNKNOWN):
+                raise DeviceInstallPending("iPhone may already be installing this app. Wait and refresh.")
             ready = self._reverify_same_ipa(
                 verified,
                 context="staged IPA changed before the installer opened it",
@@ -1258,6 +1236,8 @@ class AppRestoreService:
                 )
             if not isinstance(request_state, InstallRequestState):
                 raise AppRestoreError("IPA backend returned an invalid request state")
+            if request_state is InstallRequestState.REJECTED:
+                raise AppRestoreError("iOS отказала в установке IPA.")
             if request_state is InstallRequestState.FAILED_BEFORE_REQUEST:
                 precondition = f"pre-install state: {pre_state.value}"
                 if pre_version is not None:
@@ -1271,6 +1251,7 @@ class AppRestoreService:
                     udid,
                     verified.metadata.bundle_id,
                     expected_version=verified.metadata.version,
+                    build_number_only=verified.metadata.build_number_only,
                     require_change_from=(pre_state, pre_version)
                     if request_state is InstallRequestState.INDETERMINATE
                     else None,
@@ -1288,6 +1269,7 @@ class AppRestoreService:
                 name=verified.metadata.name,
                 version=verified.metadata.version,
                 size=verified.metadata.size,
+                build_number_only=verified.metadata.build_number_only,
             )
 
     def resolve_store_id(self, udid: str, app: OffloadedApp) -> str | None:
@@ -1327,7 +1309,7 @@ class AppRestoreService:
                 expected_bundle_id=app.bundle_id,
             )
             self._remember_app_best_effort(
-                store_id=app.store_id,
+                store_id=None,
                 bundle_id=metadata.bundle_id,
                 name=metadata.name,
                 version=metadata.version,
@@ -1338,19 +1320,22 @@ class AppRestoreService:
 
         if try_device_redownload:
             print("  asking iPhone to redownload the app…")
-        if try_device_redownload:
             self.invalidate_device_apps()
+            if self.tools.device_app_state(udid, app.bundle_id) is not DeviceAppState.OFFLOADED:
+                raise DeviceInstallPending("Состояние приложения изменилось. Обновите список на устройстве.")
             request_state = self.tools.device_request_redownload(
                 udid,
                 app.bundle_id,
             )
+            if request_state is RedownloadRequestState.REJECTED:
+                raise AppRestoreError("iOS отказала в восстановлении приложения.")
             if request_state is not RedownloadRequestState.FAILED_BEFORE_REQUEST:
                 try:
                     self._wait_for_native_redownload(udid, app.bundle_id)
                 finally:
                     self.invalidate_device_apps()
                 self._remember_app_best_effort(
-                    store_id=app.store_id,
+                    store_id=app.store_id if app.store_match == "device" else None,
                     bundle_id=app.bundle_id,
                     name=app.name,
                     version=app.version,
@@ -1371,26 +1356,10 @@ class AppRestoreService:
         else:
             print("  downloading via bundle ID…")
 
-        download_options: dict[str, bool] = {"lookup_store_id": False}
-        if acquire_license:
-            download_options["acquire_license"] = True
-        ipa = self.download(app.bundle_id, store_id, **download_options)
-        print(f"  downloaded: {ipa}")
-        print("  installing on iPhone…")
-        metadata = self.install(
-            udid,
-            ipa,
-            expected_bundle_id=app.bundle_id,
+        result = self._download_record(
+            app.bundle_id, store_id, lookup_store_id=False, acquire_license=acquire_license,
         )
-        self._remember_app_best_effort(
-            store_id=store_id,
-            bundle_id=metadata.bundle_id,
-            name=metadata.name,
-            version=metadata.version,
-            provenance="device-install",
-            status="restored",
-        )
-        return f"installed {metadata.name} {metadata.version}"
+        return self._install_download(udid, result)
 
     def resolve_missing_store_id(self, app: MissingApp) -> str | None:
         if app.store_id:
@@ -1424,7 +1393,7 @@ class AppRestoreService:
                 expected_bundle_id=app.bundle_id,
             )
             self._remember_app_best_effort(
-                store_id=app.store_id,
+                store_id=None,
                 bundle_id=metadata.bundle_id,
                 name=metadata.name,
                 version=metadata.version,
@@ -1456,23 +1425,7 @@ class AppRestoreService:
         else:
             print("  downloading via bundle ID…")
 
-        download_options: dict[str, bool] = {"lookup_store_id": False}
-        if acquire_license:
-            download_options["acquire_license"] = True
-        ipa = self.download(app.bundle_id, store_id, **download_options)
-        print(f"  downloaded: {ipa}")
-        print("  installing on iPhone…")
-        metadata = self.install(
-            udid,
-            ipa,
-            expected_bundle_id=app.bundle_id,
+        result = self._download_record(
+            app.bundle_id, store_id, lookup_store_id=False, acquire_license=acquire_license,
         )
-        self._remember_app_best_effort(
-            store_id=store_id,
-            bundle_id=metadata.bundle_id,
-            name=metadata.name,
-            version=metadata.version,
-            provenance="device-install",
-            status="restored",
-        )
-        return f"installed {metadata.name} {metadata.version}"
+        return self._install_download(udid, result)

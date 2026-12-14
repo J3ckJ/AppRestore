@@ -170,11 +170,14 @@ Item {
             x: byId.x
             y: byId.y + byId.height + (visible ? 6 : 0)
             width: byId.width
-            visible: byId.visible && (root.h.idNote || "") !== ""
+            visible: byId.visible && text !== ""
+            textFormat: Text.PlainText
+            maximumLineCount: 2
+            elide: Text.ElideRight
             wrapMode: Text.WordWrap
             token: "status"
             color: Theme.ink2
-            text: root.h.idNote || ""
+            text: idInput.text.trim() ? ui.historyTarget(idInput.text) || root.h.idNote || "" : ""
         }
 
         T {
@@ -283,7 +286,7 @@ Item {
                     text: root.h.emptyLink || ""
                     Accessible.role: Accessible.Link
                     Accessible.name: text
-                    MouseArea { anchors.fill: parent; anchors.margins: -6; cursorShape: Qt.PointingHandCursor; onClicked: ui.openSignIn() }
+                    MouseArea { anchors.fill: parent; anchors.margins: -6; cursorShape: Qt.PointingHandCursor; onClicked: root.h.signedIn ? ui.openHistory() : ui.openSignIn() }
                 }
             }
         }

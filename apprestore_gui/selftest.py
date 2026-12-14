@@ -97,7 +97,7 @@ def _ipatool() -> dict[str, str]:
 
     path = resolve_tool("ipatool")
     if not path:
-        raise FileNotFoundError("ipatool not found next to the app or on PATH")
+        raise FileNotFoundError("compatible AppRestore ipatool not found")
     tools = AppRestoreTools()
     ok, detail = tools._ipatool_check(path)
     if not ok:

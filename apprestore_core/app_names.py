@@ -38,7 +38,7 @@ GET https://itunes.apple.com/lookup?id=a,b,c&country=xx (или ?bundleId=a,b,c)
 """
 from __future__ import annotations
 
-import json
+from . import public_http
 import logging
 import re
 import threading
@@ -213,10 +213,7 @@ class AppNames:
         self.requests_made += 1
         raw = self.probe._fetch(f"{LOOKUP_URL}?{query}", HEADERS, self.probe._timeout)
         try:
-            data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
-            results = data["results"]
-            if not isinstance(results, list):
-                raise TypeError
+            results = public_http.result_rows(public_http.parse_json(raw))
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             raise _rp.LookupError_("bad JSON") from None
         wanted = set(keys)
@@ -229,8 +226,10 @@ class AppNames:
             else:
                 b = item.get("bundleId")
                 k = b.strip().casefold() if isinstance(b, str) else None
-            if k not in wanted or k in found:
+            if k not in wanted:
                 continue
+            if k in found:
+                raise _rp.LookupError_("conflicting lookup rows")
             name = _norm_name(item.get("trackName"))
             if kind == "id":
                 found[k] = (name, _rp._norm_price(item.get("price")))
@@ -252,8 +251,9 @@ class AppNames:
                     todo.append(k)
                 elif hit.name is not None:
                     names[k] = hit.name
-            for i in range(0, len(todo), self._batch):
-                chunk = todo[i:i + self._batch]
+            batch = self._batch if kind == "id" else min(self._batch, max(1, 7000 // (max(map(len, todo), default=1) + 3)))
+            for i in range(0, len(todo), batch):
+                chunk = todo[i:i + batch]
                 try:
                     found = self._lookup(kind, chunk, country)
                 except _rp.LookupError_:

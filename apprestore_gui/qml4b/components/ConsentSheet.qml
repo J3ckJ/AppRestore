@@ -1,107 +1,106 @@
 import QtQuick
+import QtQuick.Controls
 import "../theme"
 
-// Before a run (Ника 02 §5.2): how many apps get a new license on the Apple ID, and
-// how much of the 5/24 h · 15 total limit is left (license_guard.read_counts,
-// read again each time this sheet opens). Nothing starts until a choice.
+// Consent applies only to the listed IDs, for this account and this run.
 Sheet {
     id: root
     objectName: "consentSheet"
     readonly property var c: ui.consent
     title: root.c.title || ""
-    panelWidth: 600
+    panelWidth: 760
+    cancelText: root.c.cancel || "Отмена"
     onCancel: ui.consentCancel()
 
     Column {
         id: col
         width: parent.width
-        spacing: 0
+        spacing: 16
 
-        T {
-            objectName: "consentLead"
-            token: "lead"
+        Flickable {
+            id: description
             width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.c.lead || ""
-        }
-        Item { width: 1; height: 8 }
-        T {
-            token: "sheetSub"
-            color: Theme.ink2
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.c.names || ""
-        }
-        Item { width: 1; height: 12 }
-        T {
-            objectName: "consentAbout"
-            token: "sheetSub"
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: root.c.about || ""
-        }
-        Item { width: 1; height: 18 }
-        Rectangle {
-            width: parent.width
-            height: limitText.height + 24
-            radius: Theme.radiusRail
-            color: Theme.card
-            border.width: 1
-            border.color: Theme.line
-            T {
-                id: limitText
-                objectName: "consentLimit"
-                x: 14; y: 12
-                width: parent.width - 28
-                wrapMode: Text.WordWrap
-                token: "sheetSub"
-                font.features: Theme.tnum
-                text: root.c.limit || ""
+            height: Math.min(details.height, Math.max(96, root.height - 2 * Theme.sheetInsetY
+                             - Theme.sheetHead - 56 - buttons.height - col.spacing))
+            contentWidth: width
+            contentHeight: details.height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+            Column {
+                id: details
+                width: description.width - 20
+                spacing: 12
+                T {
+                    objectName: "consentLead"
+                    token: "lead"
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: root.c.lead || ""
+                }
+                T {
+                    token: "sheetSub"
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    visible: !root.c.infoOnly
+                    text: root.c.account ? "Apple ID  " + root.c.account + (root.c.country ? " · " + root.c.country : "") : "Не удалось подтвердить аккаунт."
+                }
+                T {
+                    objectName: "consentAbout"
+                    token: "sheetSub"
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    text: root.c.about || ""
+                }
+                T {
+                    objectName: "consentLimit"
+                    visible: !root.c.infoOnly
+                    token: "sheetSub"
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    text: root.c.limit || ""
+                }
+                T {
+                    objectName: "consentFine"
+                    visible: !root.c.infoOnly
+                    token: "sheetSub"
+                    color: Theme.ink2
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: [root.c.fine, root.c.paid].filter(Boolean).join("\n")
+                }
+                T {
+                    objectName: "consentNames"
+                    token: "sheetSub"
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: root.c.names || ""
+                }
             }
         }
-        Item { width: 1; height: 12; visible: warn.visible }
-        InfoLine {
-            id: warn
-            maxWidth: col.width
-            objectName: "consentFine"
-            visible: (root.c.fine || "") !== ""
-            wrap: true
-            glyph: "info"
-            text: root.c.fine || ""
-        }
-        Item { width: 1; height: 8; visible: paid.visible }
-        InfoLine {
-            id: paid
-            maxWidth: col.width
-            visible: (root.c.paid || "") !== ""
-            wrap: true
-            glyph: "info"
-            text: root.c.paid || ""
-        }
-        Item { width: 1; height: 8; visible: attempt.visible }
-        InfoLine {
-            id: attempt
-            objectName: "consentAttempt"
-            maxWidth: col.width
-            visible: (root.c.attempt || "") !== ""
-            wrap: true
-            glyph: "info"
-            text: root.c.attempt || ""
-        }
-        Item { width: 1; height: 24 }
         Row {
-            spacing: 9
+            id: buttons
+            visible: !root.c.infoOnly
+            spacing: 12
+            Cta {
+                objectName: "consentOwned"
+                text: root.c.owned || ""
+                compact: true
+                focus: enabled
+                enabledLook: !!root.c.ownedEnabled
+                onClicked: ui.consentOwnedOnly()
+            }
             Cta {
                 objectName: "consentGo"
                 text: root.c.go || ""
-                onClicked: ui.consentContinue()
-            }
-            Cta {
-                objectName: "consentOwned"
+                compact: true
                 secondary: true
-                text: root.c.owned || ""
-                enabledLook: !!root.c.ownedEnabled
-                onClicked: ui.consentOwnedOnly()
+                enabledLook: !!root.c.canAcquire
+                onClicked: ui.consentContinue()
             }
         }
     }

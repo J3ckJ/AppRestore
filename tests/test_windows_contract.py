@@ -584,7 +584,7 @@ class InstallerDependencyContractTests(unittest.TestCase):
             1,
         )[1].split("\n}", 1)[0]
 
-        self.assertIn("(3, 10) <= sys.version_info < (3, 14)", compatible)
+        self.assertIn("(3, 11) <= sys.version_info < (3, 14)", compatible)
 
     def test_inline_python_snippets_survive_powershell_51_quote_stripping(
         self,
@@ -610,10 +610,10 @@ class InstallerDependencyContractTests(unittest.TestCase):
     def test_source_launcher_supports_only_python_310_through_313(self) -> None:
         launcher = (ROOT / "apprestore.ps1").read_text(encoding="utf-8")
 
-        self.assertIn("(3, 10) <= sys.version_info < (3, 14)", launcher)
-        self.assertIn('@("-3.13", "-3.12", "-3.11", "-3.10")', launcher)
-        self.assertIn("Python версии 3.10–3.13", launcher)
-        self.assertNotIn("sys.version_info >= (3, 10)", launcher)
+        self.assertIn("(3, 11) <= sys.version_info < (3, 14)", launcher)
+        self.assertIn('@("-3.13", "-3.12", "-3.11")', launcher)
+        self.assertIn("Python версии 3.11–3.13", launcher)
+        self.assertNotIn("sys.version_info >= (3, 11)", launcher)
 
     def test_legacy_v013_fingerprint_is_bound_to_real_tag_bytes(self) -> None:
         expected_paths = (

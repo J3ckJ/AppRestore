@@ -154,14 +154,14 @@ class PlaceholderParsingTests(unittest.TestCase):
             def __exit__(self, *_args: object) -> None:
                 return None
 
-            def read(self) -> bytes:
+            def read(self, size=-1) -> bytes:
                 return (
                     b'{"resultCount":1,"results":[{"bundleId":'
                     b'"com.example.alpha","trackId":42424242}]}'
                 )
 
         with mock.patch(
-            "urllib.request.urlopen",
+            "apprestore_core.public_http.open_public",
             return_value=FakeResponse(),
         ):
             self.assertEqual(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,8 +13,6 @@ from PySide6.QtWidgets import QApplication
 
 from apprestore_gui import updater
 from apprestore_gui.update_dialog import UpdateDialog
-
-DL = "https://github.com/J3ckJ/AppRestore/releases/download/v0.3.0/"
 
 
 @pytest.fixture(scope="module")
@@ -27,18 +26,18 @@ def _info(installable=True, latest="0.3.0"):
         latest=latest,
         tag="v" + latest,
         notes="## Что нового\n* Окно",
-        page_url="https://github.com/J3ckJ/AppRestore/releases/tag/v" + latest,
-        asset_name="AppRestore-GUI-Windows.zip" if installable else None,
-        asset_url=DL + "AppRestore-GUI-Windows.zip" if installable else None,
+        immutable=True,
+        asset_name="AppRestore-GUI-Windows-safe.zip" if installable else None,
+        asset_digest="sha256:" + "a"*64,
         asset_size=5 * 1024 * 1024,
-        checksums_url=DL + "SHA256SUMS.txt",
+        checksums_size=128, checksums_digest="sha256:" + "b"*64,
     )
 
 
 def test_dialog_does_nothing_without_consent(qapp, qtbot):
     prepared = []
     dialog = UpdateDialog(_info(), frozen=True, prepare=lambda *a: prepared.append(a),
-                          confirm=lambda *_: False, launch=lambda s: None, quit_app=lambda: None)
+                          confirm=lambda *_: False)
     qtbot.addWidget(dialog)
     assert "Окно" in dialog.notes.toPlainText()
     dialog.update_button.click()
@@ -46,38 +45,64 @@ def test_dialog_does_nothing_without_consent(qapp, qtbot):
     assert dialog.update_button.isEnabled()
 
 
-def test_dialog_downloads_then_launches_swap_and_quits(qapp, qtbot, tmp_path):
-    staged = updater.StagedUpdate(info=None, staging_dir=tmp_path, new_app=tmp_path / "n", target_app=tmp_path / "t")
-    events = []
+def test_dialog_only_saves_archive_and_opens_folder_on_click(qapp, qtbot, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr("apprestore_gui.update_dialog.QDesktopServices.openUrl", opened.append)
 
     def prepare(info, progress):
         progress(1, 2)
-        events.append("prepare")
-        return staged
+        return tmp_path / "archive.zip"
 
-    dialog = UpdateDialog(_info(), frozen=True, prepare=prepare, confirm=lambda *_: True,
-                          launch=lambda s: events.append(("launch", s)), quit_app=lambda: events.append("quit"))
+    dialog = UpdateDialog(_info(), frozen=True, prepare=prepare, confirm=lambda *_: True)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.update_button.click()
+    qtbot.waitUntil(lambda: dialog.update_button.text() == "Открыть папку")
+    assert not opened and dialog.isVisible()
+    assert "новую пустую папку" in dialog.status.text()
+    dialog.update_button.click()
+    assert Path(opened.pop().toLocalFile()) == tmp_path
+
+
+def test_release_notes_are_plain_text(qapp, qtbot):
+    from dataclasses import replace
+
+    notes = "[link](file:///test) <img src=https://example.org>"
+    dialog = UpdateDialog(replace(_info(), notes=notes), frozen=True)
+    qtbot.addWidget(dialog)
+    assert dialog.notes.toPlainText() == notes
+    assert not dialog.notes.openExternalLinks() and not dialog.notes.openLinks()
+
+
+def test_dialog_can_cancel_in_flight_download(qapp, qtbot):
+    resume = threading.Event()
+
+    def prepare(info, progress):
+        resume.wait(5)
+        progress(1, 2)
+        return Path("unused")
+
+    dialog = UpdateDialog(_info(), frozen=True, prepare=prepare, confirm=lambda *_: True)
     qtbot.addWidget(dialog)
     dialog.update_button.click()
-    qtbot.waitUntil(lambda: "quit" in events, timeout=5000)
-    assert events == ["prepare", ("launch", staged), "quit"]
-    dialog.wait_for_worker()
+    assert dialog.later_button.text() == "Отменить"
+    dialog.later_button.click()
+    resume.set()
+    qtbot.waitUntil(lambda: "Загрузка отменена" in dialog.status.text())
+    assert dialog.later_button.isEnabled() and dialog.update_button.isEnabled()
+    assert dialog.update_button.text() == "Скачать и проверить"
 
 
 def test_dialog_reports_failure_and_keeps_current_version(qapp, qtbot):
     def prepare(info, progress):
         raise updater.UpdateError("контрольная сумма не совпала")
 
-    launched = []
-    dialog = UpdateDialog(_info(), frozen=True, prepare=prepare, confirm=lambda *_: True,
-                          launch=launched.append, quit_app=lambda: launched.append("quit"))
+    dialog = UpdateDialog(_info(), frozen=True, prepare=prepare, confirm=lambda *_: True)
     qtbot.addWidget(dialog)
     dialog.update_button.click()
     qtbot.waitUntil(lambda: "Не получилось" in dialog.status.text(), timeout=5000)
     assert "Текущая версия не тронута" in dialog.status.text()
-    assert launched == []
     assert dialog.update_button.isEnabled()
-    dialog.wait_for_worker()
 
 
 @pytest.mark.parametrize("installable,frozen", [(False, True), (True, False)])
@@ -112,3 +137,26 @@ def test_settings_button_checks_and_reports_latest(qapp, qtbot, monkeypatch):
     window.update_check_button.click()
     qtbot.waitUntil(lambda: bool(shown), timeout=5000)
     assert shown[0].latest == "0.3.0"
+
+
+def test_check_delayed_during_login_and_install(qapp, qtbot):
+    from apprestore_gui.ui4b.fake_data import FakeSource
+    from apprestore_gui.ui4b.qt_bridge import Restore4b
+
+    source = FakeSource("missing")
+    calls = []
+    controller = Restore4b(source, update_check=lambda: calls.append(True))
+    source.auth_phase = "need_code"
+    controller.checkUpdates()
+    assert not controller.settings["updateBusy"] and not calls
+    source.auth_phase = "out"
+    controller._checking_space = True
+    controller.checkUpdates()
+    assert not controller.settings["updateBusy"] and not calls
+    shown = []
+    controller.updateAvailable.connect(shown.append)
+    controller._on_update_checked(_info())
+    assert not shown
+    controller._checking_space = False
+    controller._on_update_checked(_info())
+    assert shown

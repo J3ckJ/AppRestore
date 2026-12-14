@@ -5,6 +5,8 @@ import plistlib
 import re
 import stat
 import zipfile
+import zlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path, PurePosixPath
 
 from .models import IpaMetadata
@@ -41,6 +43,45 @@ def _clean_text(value: object, fallback: str) -> str:
     return text or fallback
 
 
+class _UniquePlist(dict):
+    def __setitem__(self, key: str, value: object) -> None:
+        if key in self:
+            raise IpaError("duplicate plist key")
+        super().__setitem__(key, value)
+
+
+def _read_plist(archive: zipfile.ZipFile, entry: zipfile.ZipInfo) -> dict:
+    if (not 0 < entry.file_size <= MAX_PLIST_SIZE or entry.compress_size <= 0
+            or entry.file_size > MAX_PLIST_COMPRESSION_RATIO * entry.compress_size):
+        raise IpaError("IPA plist has an invalid size or compression ratio")
+    try:
+        raw = archive.read(entry)
+        info = plistlib.loads(raw, dict_type=_UniquePlist)
+    except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError,
+            ExpatError, RecursionError, EOFError, zlib.error, IndexError) as exc:
+        raise IpaError("IPA contains an unreadable plist") from exc
+    if not isinstance(info, dict):
+        raise IpaError("IPA plist root is not a dictionary")
+    return info
+
+
+def verify_store_metadata(path: Path, store_id: str, bundle_id: str) -> None:
+    """Check the metadata added by ipatool. Old local files need no Store record."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            records = [z for z in archive.infolist()
+                       if PurePosixPath(z.filename.casefold()).parts == ("itunesmetadata.plist",)]
+            if len(records) != 1 or records[0].filename != "iTunesMetadata.plist":
+                raise IpaError("missing or ambiguous iTunesMetadata.plist")
+            info = _read_plist(archive, records[0])
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, UnicodeError) as exc:
+        raise IpaError("unreadable Store metadata") from exc
+    item_id = info.get("itemId")
+    if (type(item_id) not in (str, int) or str(item_id) != store_id
+            or info.get("softwareVersionBundleId") != bundle_id):
+        raise IpaError("Store ID or bundle mismatch in iTunesMetadata.plist")
+
+
 def _main_info_plist(archive: zipfile.ZipFile) -> zipfile.ZipInfo:
     entries = archive.infolist()
     if len(entries) > MAX_ZIP_ENTRIES:
@@ -53,9 +94,9 @@ def _main_info_plist(archive: zipfile.ZipFile) -> zipfile.ZipInfo:
         parts = PurePosixPath(entry.filename).parts
         if (
             len(parts) == 3
-            and parts[0] == "Payload"
-            and parts[1].endswith(".app")
-            and parts[2] == "Info.plist"
+            and parts[0].casefold() == "payload"
+            and parts[1].casefold().endswith(".app")
+            and parts[2].casefold() == "info.plist"
         ):
             matches.append(entry)
     if not matches:
@@ -63,18 +104,16 @@ def _main_info_plist(archive: zipfile.ZipFile) -> zipfile.ZipInfo:
     if len(matches) != 1:
         raise IpaError("IPA contains multiple top-level application Info.plist files")
     entry = matches[0]
-    if entry.file_size <= 0 or entry.file_size > MAX_PLIST_SIZE:
-        raise IpaError("Info.plist has an invalid size")
-    if entry.compress_size <= 0 and entry.file_size > 0:
-        raise IpaError("Info.plist has an invalid compression size")
-    if entry.file_size / entry.compress_size > MAX_PLIST_COMPRESSION_RATIO:
-        raise IpaError("Info.plist compression ratio is suspicious")
+    if not re.fullmatch(r"Payload/[^/\\]+[.]app/Info[.]plist", entry.filename):
+        raise IpaError("invalid main application Info.plist path")
     return entry
 
 
 def read_ipa_metadata(path: str | Path) -> IpaMetadata:
     ipa_path = Path(path).expanduser()
-    if ipa_path.is_symlink():
+    if ipa_path.is_symlink() or (
+        ipa_path.exists() and getattr(ipa_path.lstat(), "st_file_attributes", 0) & 0x400
+    ):
         raise IpaError(f"refusing to follow an IPA symlink: {ipa_path}")
     if not ipa_path.is_file():
         raise IpaError(f"IPA not found: {ipa_path}")
@@ -84,16 +123,9 @@ def read_ipa_metadata(path: str | Path) -> IpaMetadata:
     try:
         with zipfile.ZipFile(ipa_path, "r") as archive:
             entry = _main_info_plist(archive)
-            raw = archive.read(entry)
-    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+            info = _read_plist(archive, entry)
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, UnicodeError) as exc:
         raise IpaError(f"invalid IPA archive: {ipa_path}") from exc
-
-    try:
-        info = plistlib.loads(raw)
-    except (plistlib.InvalidFileException, ValueError, TypeError) as exc:
-        raise IpaError("IPA contains an unreadable Info.plist") from exc
-    if not isinstance(info, dict):
-        raise IpaError("Info.plist root is not a dictionary")
 
     raw_bundle_id = info.get("CFBundleIdentifier")
     if not isinstance(raw_bundle_id, str):
@@ -114,7 +146,18 @@ def read_ipa_metadata(path: str | Path) -> IpaMetadata:
         name=name,
         version=version,
         size=ipa_path.stat().st_size,
+        build_number_only=not info.get("CFBundleShortVersionString"),
     )
+
+
+def _scan_directory(path: Path) -> bool:
+    if path.name.startswith((".apprestore-download-", "install-staging-")):
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_file_attributes", 0) & 0x400
 
 
 def scan_ipas(
@@ -146,7 +189,7 @@ def scan_ipas(
 
     for root in roots:
         root = root.expanduser()
-        if not root.is_dir():
+        if not _scan_directory(root):
             continue
         walk_failed = False
 
@@ -162,7 +205,7 @@ def scan_ipas(
         ):
             current_path = Path(current)
             directories[:] = [
-                name for name in directories if not (current_path / name).is_symlink()
+                name for name in directories if _scan_directory(current_path / name)
             ]
             for filename in files:
                 if not filename.lower().endswith(".ipa"):

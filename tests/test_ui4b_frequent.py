@@ -142,6 +142,9 @@ def test_frequent_row_goes_only_through_the_gate(qapp, tmp_path) -> None:
     assert row["action"] == "Поставить"
     before = read_counts(journal)
     c.finder.install(sid, row["name"])
+    wait(qapp, lambda: c.consent["open"])
+    assert not bought
+    c.consentContinue()
     wait(qapp, lambda: bought == [sid])
     assert not c.consent.get("open")
     assert bought == [sid]  # only via Tools.purchase_license inside run_with_free_license

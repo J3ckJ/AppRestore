@@ -29,6 +29,12 @@
 #   2059 may still use the read-only redownload channel; probe-download also
 #   inspects an unpinned updateProduct channel.
 #
+#   0009-ipatool-session-and-store-safety.patch - require explicit sign-in,
+#   migrate sessions, isolate cookies, validate purchases and downloads,
+#   request only visible locker entries and report incomplete refreshes.
+#
+#   0015-ipatool-dependencies.patch - pinned Go modules for this build.
+#
 # Dropped with 2.8.1 (covered upstream): the 2.6.0 delisted-redownload patch
 # (upstream unpinned entitlement downloads + identity checks) and the unpinned
 # updateProduct download fallback (upstream deliberately keeps delisted
@@ -37,8 +43,8 @@
 # The archive is reproducible: packaging/pack_ipatool.py writes it with a fixed
 # mtime (SOURCE_DATE_EPOCH, else the commit time of $commit), uid/gid 0 and a
 # gzip header without name or time. Same Go toolchain + same commit and
-# patches = same SHA-256. The Go toolchain is pinned below (go1.26.5, the same
-# version upstream v2.8.1 and build-ipatool.yml use); override with IPATOOL_GOTOOLCHAIN.
+# patches = same SHA-256. The Go toolchain is pinned below (go1.26.12, as in build-ipatool.yml);
+# override with IPATOOL_GOTOOLCHAIN.
 #
 # linux-amd64 is only for local checks; AppRestore does not ship it.
 #
@@ -48,7 +54,8 @@ set -euo pipefail
 asset="${1:?asset required: windows-amd64, macos-arm64, macos-amd64 or linux-amd64}"
 commit="3e84853e2e5d60540a5022b64895d496910144eb"
 version="2.8.1"
-go_toolchain="${IPATOOL_GOTOOLCHAIN:-go1.26.5}"
+runtime_version="2.8.1-apprestore.2"
+go_toolchain="${IPATOOL_GOTOOLCHAIN:-go1.26.12}"
 # Use exactly this toolchain (downloaded by go if the local one differs).
 export GOTOOLCHAIN="$go_toolchain"
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -114,6 +121,8 @@ patches=(
   "0006-ipatool-product-post-redirects.patch:1d9c10872990e9fff6802de101726ddbad13f26fedd2054ba202dae8f6691251"
   "0007-ipatool-purchase-evidence.patch:e4b25df28cc2e8c7e01aae855d556c8d49e8437ffb0590e56ed515d64088632e"
   "0008-ipatool-unavailable-redownload-update-probe.patch:fcfb39ecab336f7a865c0b7beea1b859ded469e333acba9a31c0f5a96684850d"
+  "0009-ipatool-session-and-store-safety.patch:a6bf15f34956731af8e70fd79bcde7ed0e2be2cdcdff7196ce1e15439b27f3c0"
+  "0015-ipatool-dependencies.patch:5b696d02a44f10f0f56c4e7379ec22e9f2e85398c3b93626d21ad8bd4746c123"
 )
 for entry in "${patches[@]}"; do
   patch_name="${entry%%:*}"
@@ -124,8 +133,8 @@ for entry in "${patches[@]}"; do
     echo "ipatool patch $patch_name SHA-256 mismatch: expected $patch_sha, got $actual_sha" >&2
     exit 1
   fi
-  git -C "$work/src" apply --check --whitespace=nowarn "$patch_file"
-  git -C "$work/src" apply --whitespace=nowarn "$patch_file"
+  git -C "$work/src" apply --check --whitespace=error-all "$patch_file"
+  git -C "$work/src" apply --whitespace=error-all "$patch_file"
 done
 
 go_reported="$(cd "$work/src" && go env GOVERSION)"
@@ -139,8 +148,10 @@ echo "go toolchain: $go_reported"
 # patches that ship. Mocks are generated locally; no Apple account is needed.
 (
   cd "$work/src"
+  go mod verify
   go generate ./pkg/...
-  go test ./pkg/appstore ./cmd
+  go test ./pkg/appstore ./cmd ./pkg/http ./internal/store ./internal/storeauth
+  go test -run '^Test(Transfer|AssetRedirect|ArtifactRedirect|ValidateConfig)' ./internal/store/emulator ./internal/sap ./internal/sap/assets ./internal/sap/unicorn
 )
 
 stage="$work/stage"
@@ -161,7 +172,7 @@ fi
   go build \
     -trimpath \
     -buildvcs=false \
-    -ldflags="-X github.com/majd/ipatool/v2/cmd.version=${version}" \
+    -ldflags="-X github.com/majd/ipatool/v2/cmd.version=${runtime_version}" \
     -o "$stage/bin/$name" \
     .
 )
@@ -180,6 +191,10 @@ for marker in \
   "vt=lockerData" \
   "invalid Apple product redirect" \
   "purchase response unconfirmed" \
+  "expected-account-sha256" \
+  "expected-country" \
+  "expected-bundle-id" \
+  "$runtime_version" \
   "update_unpinned"
 do
   if ! grep -a -F -q -e "$marker" "$stage/bin/$name"; then
@@ -231,10 +246,15 @@ if [[ "$goos" == "$host_os" && "$goarch" == "$host_arch" ]]; then
   chmod +x "$stage/bin/$name" || true
   reported="$("$stage/bin/$name" --version 2>&1 || true)"
   printf '%s\n' "$reported"
-  if [[ "$reported" != *"$version"* ]]; then
-    echo "ipatool --version did not report $version" >&2
+  if [[ "$reported" != "ipatool version $runtime_version" ]]; then
+    echo "ipatool --version did not report $runtime_version" >&2
     exit 1
   fi
+fi
+
+# Exercise the Python client against the actual CLI, without account access.
+if [[ "$goos" == "$host_os" && "$goarch" == "$host_arch" ]]; then
+  "$python_bin" -I "$root/packaging/check_helper.py" "$stage/bin/$name"
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then

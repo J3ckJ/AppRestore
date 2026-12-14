@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,9 +35,10 @@ class FakeService:
 
 @pytest.fixture(scope="module")
 def qapp():
-    from PySide6.QtCore import QCoreApplication
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
 
-    return QCoreApplication.instance() or QCoreApplication([])
+    return QApplication.instance() or QApplication([])
 
 
 def _drain(app) -> None:
@@ -47,6 +49,8 @@ def _drain(app) -> None:
 
 @pytest.fixture()
 def session(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for name in ("HOME", "USERPROFILE", "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
     monkeypatch.setattr(qs, "GuiService", lambda demo_mode=False: FakeService())
     monkeypatch.setattr(qs, "load_bindings", lambda: {})
     monkeypatch.setattr(qs, "forget_session", lambda email: None)
@@ -220,3 +224,36 @@ def test_other_install_errors_do_not_offer_relogin(session) -> None:
     s, prompts, _ = session
     _failing_install(s, ToolUnavailable("failed to purchase item: something else"))
     assert not s.sessionRelogin and prompts == []
+
+def test_login_mismatch_never_binds_or_saves_under_the_entered_email(session, monkeypatch):
+    s, _, _ = session
+    s._signed = False
+    s._phase = "checking"
+    s._pending_email = "different@example.invalid"
+    s._account_email = ""
+    s._udid = "demo-device"
+    s.service.keychain_ready = lambda: True
+    s.service.core.tools.ipatool_auth_info = lambda: {"email": EMAIL}
+    monkeypatch.setattr(qs, "save_session", lambda *_: pytest.fail("unverified identity"))
+    monkeypatch.setattr(qs, "remember_binding", lambda *_: pytest.fail("unexpected binding"))
+    monkeypatch.setattr(s._purchases, "start", lambda: pytest.fail("unexpected refresh"))
+    s._refresh_auth()
+    assert not s.signedIn and not s.accountEmail and not s._pending_email
+    assert "Не удалось подтвердить" in s.authStatus
+
+
+def test_partial_logout_clears_ui_but_does_not_report_success(session):
+    s, _, cache = session
+    s._purchases.set_account(EMAIL)
+    cache.save(cache.account_key(EMAIL), [CachedPurchase(1, "local.demo", "Example")])
+    s._purchases.show_cached()
+    s._passphrases.update({EMAIL: "synthetic", "other@example.invalid": "another"})
+
+    def fail():
+        raise OSError("synthetic-marker")
+
+    s.service.revoke = fail
+    s.signOut()
+    assert not s.signedIn and not s.accountEmail and not s._passphrases
+    assert not s.purchases and not cache.path.exists()
+    assert "не полностью" in s.authStatus and "synthetic-marker" not in s.authStatus

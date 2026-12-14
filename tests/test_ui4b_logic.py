@@ -121,9 +121,13 @@ def make_selection() -> selection.Selection:
     return selection.Selection(items, space=space.DeviceSpace(128 * GB, 2 * GB))
 
 
-def test_default_selection_is_removed_apps_only() -> None:
+def test_default_selection_is_empty_regardless_of_arrival_order() -> None:
     sel = make_selection()
-    assert {it.key for it in sel.selected_items()} == {"sber", "vtb"}
+    assert not sel.selected_items()
+    items = list(sel.items)
+    sel.set_items([i for i in items if i.group == GROUP_OFFLOADED])
+    sel.set_items(items)
+    assert not sel.selected_items()
 
 
 def test_region_items_cannot_be_selected() -> None:
@@ -175,18 +179,22 @@ def test_search_by_name_developer_store_id_and_link() -> None:
 
 def test_select_all_applies_to_what_is_visible() -> None:
     sel = make_selection()
+    sel.toggle_group(GROUP_REMOVED)
     sel.set_query("google")
     sel.select_visible(True)
     assert {it.key for it in sel.selected_items()} == {"sber", "vtb", "gmail", "maps"}
     sel.select_visible(False)
     assert {it.key for it in sel.selected_items()} == {"sber", "vtb"}
+    assert sel.hidden_selected() == 2
+    sel.clear_all()
+    assert not sel.selected_items()
 
 
 def test_rail_counts_and_filter() -> None:
     sel = make_selection()
     rail = {r["key"]: r for r in sel.rail_rows()}
     assert [r["key"] for r in sel.rail_rows()] == ["all", GROUP_REMOVED, GROUP_OFFLOADED, GROUP_REGION]
-    assert rail["all"]["count"] == 6 and rail["all"]["sub"] == "выбрано 2"
+    assert rail["all"]["count"] == 6 and rail["all"]["sub"] == "выбрано 0"
     assert rail[GROUP_REGION]["sub"] == "нельзя выбрать"
     sel.set_rail(GROUP_OFFLOADED)
     assert {r["group"] for r in sel.rows()} == {GROUP_OFFLOADED}
@@ -194,6 +202,7 @@ def test_rail_counts_and_filter() -> None:
 
 def test_marks_survive_new_list_and_drop_vanished_keys() -> None:
     sel = make_selection()
+    sel.toggle_group(GROUP_REMOVED)
     sel.toggle("gmail")
     sel.set_items([it for it in sel.items if it.key != "sber"])
     assert {it.key for it in sel.selected_items()} == {"vtb", "gmail"}
@@ -315,7 +324,7 @@ def test_flow_blocks_when_space_is_over() -> None:
     assert plan.blocked and backend.calls == [] and not flow.running
 
 
-def test_flow_goes_through_gated_store_install_then_offloaded_batch() -> None:
+def test_flow_dispatches_one_install_per_settlement() -> None:
     backend = Backend()
     flow = RestoreFlow(backend)
     items = [
@@ -332,9 +341,11 @@ def test_flow_goes_through_gated_store_install_then_offloaded_batch() -> None:
     flow.on_install_settled("492224193", True, "")
     assert backend.calls[-1] == ("install_ipa", "/x.ipa")
     flow.on_install_settled("/x.ipa", False, "Файл копии не найден.")
-    assert backend.calls[-1] == ("restore_offloaded", ["com.a", "com.b"])
+    assert backend.calls[-1] == ("restore_offloaded", ["com.a"])
     flow.on_app_restored("com.a")
-    assert len(backend.calls) == 3  # the batch is not sent twice
+    assert len(backend.calls) == 3
+    flow.on_restore_settled("")
+    assert backend.calls[-1] == ("restore_offloaded", ["com.b"])
     flow.on_restore_settled("B: Нет связи")
     states = [e.state for e in flow.queue.entries]
     assert states == [DONE, FAILED, DONE, FAILED]
@@ -364,8 +375,9 @@ def test_queue_rows_and_stop() -> None:
     phone = stuck.rows()[0]
     assert phone["stage"] == 1 and phone["detail"] == "Ставится на iPhone" and phone["percent"] == -1
     queue.stop()
-    assert not queue.active and queue.finished
+    assert queue.active and not queue.finished
     queue.settle("a", True)
+    assert not queue.active and queue.finished
     assert queue.current() is None  # stopped: nothing new starts
 
 
@@ -607,7 +619,7 @@ def test_home_always_offers_picker_even_when_everything_fits() -> None:
 def test_lead_one_and_many_names() -> None:
     roomy = space.DeviceSpace(128 * GB, 50 * GB)
     one = home.home_view(home.HomeInput(connected=True, signed_in=True, items=_sized(1), space=roomy))
-    assert one["lead"] == "<b>App0</b> пропало с телефона, его больше нет в App Store. Его можно вернуть."
+    assert one["lead"] == "<b>App0</b> пропало с телефона. Можно попробовать вернуть его."
     six = home.home_view(home.HomeInput(connected=True, signed_in=True, items=_sized(6), space=roomy))
     assert six["lead"].startswith("<b>App0, App1, App2 и ещё 3</b> пропали с телефона")
 
@@ -843,7 +855,7 @@ def test_plan_licenses_counts_only_free_and_not_owned() -> None:
 
     items = removed4() + [item("o1", GROUP_OFFLOADED, 10)]
     owned = {items[2].store_id}  # ВТБ is on the Apple ID
-    prices = {items[0].store_id: 0, items[1].store_id: "0.0", items[3].store_id: 2.99}
+    prices = {items[0].store_id: 0, items[1].store_id: 0.0, items[3].store_id: 2.99}
     plan = licenses.plan_licenses(items, owned, prices)
     assert [i.label for i in plan.need] == ["Сбер", "Т-Банк"] and plan.k == 2
     assert [i.label for i in plan.paid] == ["Альфа"]
@@ -865,11 +877,11 @@ def test_consent_view_texts_from_counts() -> None:
     # Ника 02 §5.2: K inside the sentence, no «бесплатн…» on any license text
     assert v["lead"] == "Для 4 приложений программа возьмёт лицензию на ваш Apple ID."
     assert v["title"] == "Перед началом"
-    assert v["about"].startswith("Это то же, что нажать «Получить» в App Store")
+    assert "нулевую цену" in v["about"]
     assert v["limit"] == "Осталось сегодня — 3 из 5 · Осталось всего — 6 из 15"
     assert v["fine"].startswith("Сегодня хватит на 3 из 4. Остальные не тронем и покажем в итоге")
     assert "бесплатн" not in repr(v).casefold()
-    assert (v["go"], v["owned"], v["cancel"]) == ("Продолжить", "Только уже купленные", "Отмена")
+    assert (v["go"], v["owned"], v["cancel"]) == ("Получить и установить", "Только уже купленные", "Отмена")
     one = licenses.plan_licenses(removed4()[:1], set(), {removed4()[0].store_id: 0})
     assert licenses.consent_view(one, (0, 0))["lead"] == "Для 1 приложения программа возьмёт лицензию на ваш Apple ID."
     assert licenses.consent_view(one, (0, 0))["fine"] == "Уже купленные и сгруженные в лимит не входят."
@@ -1082,7 +1094,7 @@ def test_region_group_no_region_links_home_count_unchanged() -> None:
     header = next(r for r in selection.Selection(plain).rows() if r["kind"] == "header" and r["group"] == GROUP_REGION)
     assert header["action"] == ""
     v = home.home_view(home.HomeInput(connected=True, signed_in=True, items=items))
-    assert v["links"] == ["Поставить из файла на компьютере…"]
+    assert v["links"] == ["Поставить из файла на компьютере…", "Найти другое приложение"]
     assert "резервной копии" in v["fine"]
 
 
@@ -1186,3 +1198,44 @@ def test_onboarding_step1_illustration_and_step4_gradual() -> None:
     assert all(not t["pending"] for t in scanning_tiles(phone, 1.0))
     assert scanning_count(40, 0.25, False) == 10 and scanning_count(40, 0.25, True) == 40
     assert scanning_count(40, 0.0, False) == 0
+
+
+@pytest.mark.parametrize("status", ("AVAILABLE", "UNKNOWN", "DELISTED"))
+def test_missing_on_phone_and_delisted_are_distinct(status) -> None:
+    from apprestore_gui.ui4b.region import apply_statuses
+
+    candidate = removed4()[0]
+    (entry,) = apply_statuses([candidate], {candidate.store_id: status})
+    view = home.home_view(home.HomeInput(connected=True, signed_in=True, items=[entry]))
+    assert "больше нет в App Store" not in view["lead"]
+    assert catalog.GROUP_TITLES[entry.group] == "Нет на устройстве"
+    assert ("Удалено" in entry.note) == (status == "DELISTED")
+    assert not selection.Selection([entry]).selected_items()
+
+
+def test_failed_restore_does_not_mark_other_apps_as_new() -> None:
+    apps = removed4()[:2]
+    queue = RestoreQueue()
+    queue.start(apps[:1])
+    queue.settle(apps[0].key, False, "Не получилось")
+    tiles = home.phone_tiles(home.HomeInput(items=apps, queue=queue), home.STATE_DONE)
+    assert [t["kind"] for t in tiles] == ["slot", "slot"]
+
+
+def test_clear_all_drops_offline_and_filtered_marks() -> None:
+    sel = make_selection()
+    sel.select_visible(True)
+    sel.set_offline(True)
+    sel.set_query("nothing")
+    sel.clear_all()
+    sel.set_offline(False)
+    assert not sel.selected_items()
+
+
+def test_changed_store_id_requires_a_new_explicit_selection() -> None:
+    candidate = removed4()[0]
+    sel = selection.Selection([candidate], selected=[candidate.key])
+    sel.set_items([replace(candidate, name="new display name")])
+    assert sel.is_selected(candidate.key)
+    sel.set_items([replace(candidate, store_id="123456789")])
+    assert not sel.selected_items()

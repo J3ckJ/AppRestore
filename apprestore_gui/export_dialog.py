@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from apprestore_core.models import InstalledApp
 from apprestore_gui.errors import explain_user_error
+from apprestore_gui.icons_cache import ArtworkCache
 from apprestore_gui.message_box import show_message
 from apprestore_gui.service_adapter import GuiService
 from apprestore_gui.theme import ACCENT_SOFT, BAD, LINE, MUTED, OK, PANEL

@@ -57,7 +57,9 @@ class RestoreQueue:
 
     @property
     def active(self) -> bool:
-        return any(entry.state in (WAIT, CURRENT) for entry in self.entries) and not self.stopped
+        return self.current() is not None or (
+            not self.stopped and any(entry.state == WAIT for entry in self.entries)
+        )
 
     def done_keys(self) -> set[str]:
         return {entry.item.key for entry in self.entries if entry.state == DONE}
@@ -110,8 +112,9 @@ class RestoreQueue:
             entry.stage = STAGE_INSTALL
 
     def settle(self, key: str, ok: bool, error: str = "") -> None:
-        entry = self._find(key) or self.current()
-        if entry is None:
+        entry = self.current()
+        if (entry is None or not key or key not in
+                (entry.item.key, entry.item.store_id, entry.item.bundle_id, entry.item.ipa_path)):
             return
         entry.state = DONE if ok else FAILED
         entry.stage = STAGE_DONE if ok else entry.stage

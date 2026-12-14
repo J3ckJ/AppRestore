@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "requirements" / "wheels" / "hexdump-3.3-py3-none-any.whl"
 VENDORED_SOURCE = ROOT / "requirements" / "sources" / "hexdump-3.3.zip"
 PYTHON_VERSION = (3, 12, 13)
-SETUPTOOLS_VERSION = "83.0.0"
+SETUPTOOLS_VERSION = "84.2.1"
 WHEEL_VERSION = "0.46.3"
 SOURCE_URL = (
     "https://files.pythonhosted.org/packages/source/h/hexdump/hexdump-3.3.zip"
@@ -176,7 +176,7 @@ def normalize_wheel(raw_wheel: Path) -> bytes:
         ):
             raise SystemExit("built wheel contains unexpected package metadata")
         if (
-            b"Generator: setuptools (83.0.0)\n" not in wheel_metadata
+            b"Generator: setuptools (84.2.1)\n" not in wheel_metadata
             or b"Tag: py3-none-any\n" not in wheel_metadata
         ):
             raise SystemExit("built wheel contains unexpected wheel metadata")

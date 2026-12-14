@@ -18,16 +18,16 @@ def test_saved_session_can_be_restored_without_touching_the_other(tmp_path: Path
     root = tmp_path / "vaults"
     live.mkdir()
     (live / "account").write_text("secret-a", encoding="utf-8")
-    (live / "cookies").write_text("cookies-a", encoding="utf-8")
+    (live / "cookies-v2").write_text("cookies-a", encoding="utf-8")
     assert save_session("One@iCloud.com", live=live, root=root)
     (live / "account").write_text("secret-b", encoding="utf-8")
-    (live / "cookies").write_text("cookies-b", encoding="utf-8")
+    (live / "cookies-v2").write_text("cookies-b", encoding="utf-8")
     assert save_session("two@icloud.com", live=live, root=root)
 
     assert has_session("one@icloud.com", root)
     assert restore_session("one@icloud.com", live=live, root=root)
     assert (live / "account").read_text(encoding="utf-8") == "secret-a"
-    assert (live / "cookies").read_text(encoding="utf-8") == "cookies-a"
+    assert (live / "cookies-v2").read_text(encoding="utf-8") == "cookies-a"
     assert has_session("two@icloud.com", root)
 
 
@@ -57,7 +57,7 @@ def sessions(tmp_path):
     live, root = tmp_path / "live", tmp_path / "vaults"
     live.mkdir()
     for email, label in (("a@example.com", "A"), ("b@example.com", "B")):
-        for name in ("account", "cookies", "kbsync-v1"):
+        for name in ("account", "cookies-v2", "kbsync-v1"):
             (live / name).write_text(f"{label}-{name}")
         assert save_session(email, live=live, root=root)
     return live, root
@@ -68,7 +68,7 @@ def snapshot(path):
 
 
 @pytest.mark.parametrize("saving", [False, True])
-@pytest.mark.parametrize("step", ["account", "cookies", "kbsync-v1", "old", "new", "marker"])
+@pytest.mark.parametrize("step", ["account", "cookies-v2", "kbsync-v1", "old", "new", "marker"])
 def test_io_failure_keeps_previous_session_and_marker(sessions, monkeypatch, saving, step):
     live, root = sessions
     dest = vault.vault_path("a@example.com", root) if saving else live
@@ -105,12 +105,12 @@ def test_io_failure_keeps_previous_session_and_marker(sessions, monkeypatch, sav
 def test_restore_preserves_other_files_and_removes_absent_optional_credentials(sessions):
     live, root = sessions
     source = vault.vault_path("a@example.com", root)
-    (source / "cookies").unlink()
+    (source / "cookies-v2").unlink()
     (source / "kbsync-v1").unlink()
     (live / "settings.json").write_text("keep me")
     assert restore_session("a@example.com", live=live, root=root)
     assert (live / "account").read_text() == "A-account"
-    assert not (live / "cookies").exists()
+    assert not (live / "cookies-v2").exists()
     assert not (live / "kbsync-v1").exists()
     assert (live / "settings.json").read_text() == "keep me"
     assert vault.active_email(root) == "a@example.com"
@@ -148,8 +148,8 @@ def test_forget_without_an_account_does_not_delete_the_vault(sessions):
 def test_credential_symlink_is_rejected_without_changing_live_files(sessions):
     live, root = sessions
     source = vault.vault_path("a@example.com", root)
-    (source / "cookies").unlink()
-    (source / "cookies").symlink_to(live / "cookies")
+    (source / "cookies-v2").unlink()
+    (source / "cookies-v2").symlink_to(live / "cookies-v2")
     before = snapshot(live)
     with pytest.raises(OSError, match="ссылку"):
         restore_session("a@example.com", live=live, root=root)

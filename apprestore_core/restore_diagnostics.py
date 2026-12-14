@@ -23,6 +23,7 @@ from .ipatool_api import classify_error
 from .license_gate import run_with_free_license
 from .license_journal import PurchaseRefused
 from .region_probe import RegionProbe
+from .service import DownloadLicenseMissing
 from .tools import ToolUnavailable
 
 
@@ -125,7 +126,7 @@ def run_report(tools, targets: list[tuple[str, str]], output: Path, *,
             row["outcome"] = probe_outcome(probe)
             write_report(output, report)
             if row["outcome"] == "license_required":
-                raise ToolUnavailable("license is required")
+                raise DownloadLicenseMissing("license is required")
             if row["outcome"] != "package_and_license_offered":
                 raise ToolUnavailable("download channels did not offer a package and license")
             return probe
@@ -142,7 +143,7 @@ def run_report(tools, targets: list[tuple[str, str]], output: Path, *,
         try:
             run_with_free_license(sid, attempt, tools=tools, acquire=acquire_license,
                                   journal=journal, mode="diagnostic",
-                                  notify=before_purchase)
+                                  notify=before_purchase, expected_account=account, expected_country=country)
         except Exception as exc:
             row["errorCategory"] = classify_error(str(exc)).value
         row["purchase"] = tools.last_purchase_diagnostic
